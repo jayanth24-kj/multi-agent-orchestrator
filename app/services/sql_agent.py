@@ -1,8 +1,13 @@
 
 import json
 import logging
+import os
+import sys
+
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+
+from app.config import settings
 from app.utils.currency import format_currency_in_answer
 from app.llm.provider import generate_response
 from app.services.sql_query_service import generate_sql
@@ -15,10 +20,24 @@ logger = logging.getLogger(__name__)
 # MCP SERVER CONFIGURATION
 # --------------------------------------------------
 
+# Explicitly pass the main application's environment
+# to the MCP subprocess.
+
+mcp_environment = os.environ.copy()
+
+# Ensure both FastAPI and MCP use the same database directory.
+mcp_environment["DATA_DIR"] = str(settings.DATA_DIR)
+
 server_params = StdioServerParameters(
-    command="python",
+    command=sys.executable,
     args=["-m", "app.mcp_server.server"],
-    env=None
+    env=mcp_environment
+)
+
+logger.info(
+    "MCP server configured | Python=%s | DATA_DIR=%s",
+    sys.executable,
+    settings.DATA_DIR
 )
 
 
@@ -96,6 +115,7 @@ The data field must contain the SQL result records exactly as supplied.
 
     try:
         result = json.loads(response)
+
     except json.JSONDecodeError as exc:
         raise ValueError(
             "SQL agent returned invalid answer JSON"
@@ -133,13 +153,16 @@ async def run_sql_agent(
 ):
 
     # STEP 1: Generate SQL
+
     sql_query = await generate_sql(
         user_question,
         chat_history
     )
 
     # STEP 2: Execute SQL through MCP
+
     try:
+
         async with stdio_client(server_params) as (read, write):
 
             async with ClientSession(read, write) as session:
@@ -154,6 +177,7 @@ async def run_sql_agent(
                 )
 
                 if result.isError:
+
                     error_messages = [
                         item.text
                         for item in result.content
@@ -183,6 +207,7 @@ async def run_sql_agent(
 
                         if isinstance(parsed_result, list):
                             query_results.extend(parsed_result)
+
                         else:
                             query_results.append(parsed_result)
 
@@ -201,6 +226,7 @@ async def run_sql_agent(
         ) from exc
 
     # STEP 3: Generate natural-language answer
+
     answer_result = await generate_natural_language_answer(
         user_question,
         query_results,
@@ -208,6 +234,7 @@ async def run_sql_agent(
     )
 
     # STEP 4: Return structured response
+
     return {
         "question": user_question,
         "generated_sql": sql_query,
