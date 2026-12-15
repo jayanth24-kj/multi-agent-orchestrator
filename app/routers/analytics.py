@@ -1,4 +1,6 @@
 
+from datetime import date
+
 from fastapi import APIRouter, HTTPException
 
 from app.services.sales_analytics import get_sales_summary
@@ -11,10 +13,28 @@ router = APIRouter(
 
 
 @router.get("/sales-summary")
-async def sales_summary():
-
+async def sales_summary(
+    start_date: date | None = None,
+    end_date: date | None = None,
+    product: str | None = None,
+    region: str | None = None
+):
     try:
-        return get_sales_summary()
+        if start_date and end_date and start_date > end_date:
+            raise HTTPException(
+                status_code=400,
+                detail="start_date cannot be after end_date"
+            )
+
+        return get_sales_summary(
+            start_date=start_date.isoformat() if start_date else None,
+            end_date=end_date.isoformat() if end_date else None,
+            product=product,
+            region=region
+        )
+
+    except HTTPException:
+        raise
 
     except Exception:
         raise HTTPException(
