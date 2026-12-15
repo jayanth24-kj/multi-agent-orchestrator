@@ -8,7 +8,7 @@ def get_sales_summary():
     cursor = connection.cursor()
 
     try:
-        # Overall sales performance
+        # 1. Overall sales performance
         cursor.execute("""
             SELECT
                 COUNT(*) AS total_transactions,
@@ -19,7 +19,7 @@ def get_sales_summary():
 
         overall = dict(cursor.fetchone())
 
-        # Product-wise performance
+        # 2. Product-wise performance
         cursor.execute("""
             SELECT
                 product,
@@ -34,7 +34,7 @@ def get_sales_summary():
             dict(row) for row in cursor.fetchall()
         ]
 
-        # Region-wise performance
+        # 3. Region-wise performance
         cursor.execute("""
             SELECT
                 region,
@@ -49,10 +49,27 @@ def get_sales_summary():
             dict(row) for row in cursor.fetchall()
         ]
 
+        # 4. Monthly sales performance
+        cursor.execute("""
+            SELECT
+                strftime('%Y-%m', sale_date) AS month,
+                SUM(quantity) AS units_sold,
+                SUM(quantity * unit_price) AS revenue,
+                COUNT(*) AS total_transactions
+            FROM sales
+            GROUP BY strftime('%Y-%m', sale_date)
+            ORDER BY month ASC
+        """)
+
+        monthly_performance = [
+            dict(row) for row in cursor.fetchall()
+        ]
+
         return {
             "overall": overall,
             "product_performance": product_performance,
-            "region_performance": region_performance
+            "region_performance": region_performance,
+            "monthly_performance": monthly_performance
         }
 
     finally:
