@@ -1,12 +1,15 @@
+
 import os
 import json
 import asyncio
 import re
 import logging
+
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from langchain_core.messages import AIMessage
+
 from app.services.sales_analytics import get_sales_summary
 from app.llm.provider import generate_response
 from app.orchestrator.state import AgentState
@@ -44,6 +47,59 @@ def parse_json_response(response: str) -> dict:
 
     except (json.JSONDecodeError, TypeError):
         raise ValueError("LLM returned invalid JSON response")
+
+
+# --------------------------------------------------
+# CONVERSATION HISTORY HELPER
+# --------------------------------------------------
+
+def build_chat_history(messages, limit=6):
+
+    history = []
+
+    for message in messages[-limit:]:
+
+        content = message.content
+
+        if isinstance(content, list):
+
+            content = " ".join(
+                str(item.get("text", item))
+                if isinstance(item, dict)
+                else str(item)
+                for item in content
+            )
+
+        content = str(content)
+
+        if message.type == "human":
+            role = "user"
+
+        elif message.type == "ai":
+
+            role = "assistant"
+
+            try:
+                previous_response = json.loads(content)
+
+                if isinstance(previous_response, dict):
+                    content = previous_response.get(
+                        "answer",
+                        content
+                    )
+
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        else:
+            role = message.type
+
+        history.append({
+            "role": role,
+            "content": content[:1500]
+        })
+
+    return history
 
 
 # --------------------------------------------------
@@ -114,14 +170,92 @@ async def call_mcp_tool(
 # --------------------------------------------------
 
 async def sales_analytics_node(state: AgentState):
-    """
-    Fetch aggregated sales analytics and business insights.
-    """
 
-    analytics_data = await asyncio.to_thread(get_sales_summary)
+    analytics_data = await asyncio.to_thread(
+        get_sales_summary
+    )
+
+    prompt = f"""
+Analyze the following sales analytics data.
+
+SALES ANALYTICS DATA:
+{json.dumps(analytics_data, indent=2, default=str)}
+
+Your tasks:
+
+1. Write an executive summary of overall sales performance.
+2. Identify important product performance findings.
+3. Identify important regional performance findings.
+4. Explain monthly revenue trends.
+5. Identify potential business risks or areas needing attention.
+6. Provide practical business recommendations.
+
+STRICT RULES:
+- Use only the supplied analytics data.
+- Never invent revenue, quantities, percentages, or trends.
+- Do not assume growth or decline without comparing actual values.
+- If data is insufficient, explicitly mention it.
+- Keep explanations clear and business-oriented.
+- All monetary values must be expressed in INR.
+- Never use $, USD, or any other currency symbol.
+- Preserve the exact numerical values from the supplied data.
+- Use ₹ or INR when describing revenue.
+
+Return a JSON object with this structure:
+
+{{
+    "executive_summary": "string",
+    "key_findings": ["string"],
+    "risks": ["string"],
+    "recommendations": ["string"]
+}}
+"""
+
+    system_instruction = """
+You are a senior business intelligence analyst.
+
+Analyze SQL-generated sales metrics and explain
+their business meaning accurately.
+
+Never fabricate numerical values.
+Use only the supplied data.
+Return valid JSON.
+"""
+
+    try:
+
+        response = await generate_response(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            json_mode=True,
+            agent_name="sales_analytics"
+        )
+
+        business_analysis = parse_json_response(response)
+
+    except Exception as error:
+
+        logger.exception(
+            "Sales analytics LLM analysis failed: %s",
+            error
+        )
+
+        business_analysis = {
+            "executive_summary": (
+                "Numerical sales analytics were generated "
+                "successfully, but the AI explanation "
+                "is temporarily unavailable."
+            ),
+            "key_findings": [],
+            "risks": [],
+            "recommendations": []
+        }
 
     return {
-        "tool_result": analytics_data
+        "tool_result": {
+            "analytics_data": analytics_data,
+            "business_analysis": business_analysis
+        }
     }
 
 
@@ -139,10 +273,6 @@ async def supervisor_node(state: AgentState):
 
     has_history = len(previous_messages) > 0
 
-    # --------------------------------------------------
-    # HELPER: MATCH COMPLETE PHRASES
-    # --------------------------------------------------
-
     def matches_phrase(phrases):
 
         return any(
@@ -152,6 +282,17 @@ async def supervisor_node(state: AgentState):
             )
             for phrase in phrases
         )
+
+    def route_to(agent_name, reason):
+
+        print("SUPERVISOR: Rule-based routing")
+        print(f"SUPERVISOR ROUTED TO: {agent_name}")
+        print(f"ROUTING REASON: {reason}")
+
+        return {
+            "next_agent": agent_name,
+            "clarification_required": False
+        }
 
     # --------------------------------------------------
     # 1. DESTRUCTIVE REQUEST GUARD
@@ -180,254 +321,330 @@ async def supervisor_node(state: AgentState):
         print("SUPERVISOR ROUTED TO: unsupported")
 
         return {
-            "next_agent": "unsupported"
+            "next_agent": "unsupported",
+            "clarification_required": False
         }
 
     # --------------------------------------------------
-    # 2. RULE-BASED FAST PATH
+    # 2. AMBIGUOUS REFERENCES WITHOUT HISTORY
     # --------------------------------------------------
 
-    if not has_history:
+    ambiguous_references = [
+        "it",
+        "its",
+        "that",
+        "this",
+        "they",
+        "them",
+        "their",
+        "the other one",
+        "same product",
+        "same region",
+        "that product",
+        "that region",
+    ]
 
-        # ----------------------------------------------
-        # A. PARALLEL ANALYSIS
-        # ----------------------------------------------
+    has_ambiguous_reference = any(
+        re.search(
+            r"\b" + re.escape(reference) + r"\b",
+            query
+        )
+        for reference in ambiguous_references
+    )
 
-        parallel_phrases = [
-            "parallel analysis",
-            "combined analysis",
-            "combined product and regional",
-            "combined product and region",
-            "product and regional breakdown",
-            "product and region breakdown",
-            "product-wise and region-wise",
-            "cross-dimensional",
-            "cross dimensional",
-            "multi-dimensional",
-            "multi dimensional",
-            "comprehensive breakdown",
-            "product and regional insights",
-            "product and region insights",
-            "across products and regions",
-        ]
+    if not has_history and has_ambiguous_reference:
 
-        if matches_phrase(parallel_phrases):
+        print(
+            "SUPERVISOR: Ambiguous reference without conversation history"
+        )
+        print("SUPERVISOR ROUTED TO: unsupported")
 
-            print("SUPERVISOR: Rule-based routing")
-            print("SUPERVISOR ROUTED TO: parallel_analysis")
+        return {
+            "next_agent": "unsupported",
+            "clarification_required": True
+        }
 
-            return {
-                "next_agent": "parallel_analysis"
-            }
+    # --------------------------------------------------
+    # 3. PARALLEL ANALYSIS
+    # --------------------------------------------------
 
-        # ----------------------------------------------
-        # B. SALES ANALYTICS
-        # ----------------------------------------------
+    parallel_phrases = [
+        "parallel analysis",
+        "combined analysis",
+        "combined product and regional",
+        "combined product and region",
+        "product and regional breakdown",
+        "product and region breakdown",
+        "product-wise and region-wise",
+        "cross-dimensional",
+        "cross dimensional",
+        "multi-dimensional",
+        "multi dimensional",
+        "comprehensive breakdown",
+        "product and regional insights",
+        "product and region insights",
+        "across products and regions",
+    ]
 
-        analytics_phrases = [
-            "sales summary",
-            "sales dashboard",
-            "business insights",
-            "sales performance",
-            "overall performance",
-            "overall sales",
-            "business performance",
-            "revenue summary",
-            "sales overview",
-            "monthly sales",
-            "monthly revenue",
-            "product performance",
-            "top performing product",
-            "top performing region",
-        ]
+    if matches_phrase(parallel_phrases):
 
-        if matches_phrase(analytics_phrases):
-
-            print("SUPERVISOR: Rule-based routing")
-            print("SUPERVISOR ROUTED TO: sales_analytics")
-
-            return {
-                "next_agent": "sales_analytics"
-            }
-
-        # ----------------------------------------------
-        # C. GENERAL SALES ANALYSIS
-        # ----------------------------------------------
-
-        analysis_keywords = [
-            "analyze",
-            "analyse",
-            "sales analysis",
-            "comprehensive analysis",
-            "analyze sales",
-            "analyse sales",
-            "analyze overall",
-            "analyse overall",
-        ]
-
-        if matches_phrase(analysis_keywords):
-
-            print("SUPERVISOR: Rule-based routing")
-            print("SUPERVISOR ROUTED TO: sales_analysis")
-
-            return {
-                "next_agent": "sales_analysis"
-            }
-
-        # ----------------------------------------------
-        # D. REGION ANALYSIS
-        # ----------------------------------------------
-
-        region_phrases = [
-            "sales by region",
-            "sale by region",
-            "by region",
-            "per region",
-            "region-wise sales",
-            "regional sales",
-            "grouped by region",
-            "sales grouped by region",
-            "revenue by region",
-        ]
-
-        if matches_phrase(region_phrases):
-
-            print("SUPERVISOR: Rule-based routing")
-            print("SUPERVISOR ROUTED TO: region_analyst")
-
-            return {
-                "next_agent": "region_analyst"
-            }
-
-        # ----------------------------------------------
-        # E. ALL SALES TRANSACTIONS
-        # ----------------------------------------------
-
-        all_sales_phrases = [
-            "all sales",
-            "all transactions",
-            "list all sales",
-            "display all sales",
-            "fetch all sales",
-            "show all sales",
-            "get all sales",
-            "all sales records",
-            "show me everything",
-            "show me all transactions",
-        ]
-
-        if matches_phrase(all_sales_phrases):
-
-            print("SUPERVISOR: Rule-based routing")
-            print("SUPERVISOR ROUTED TO: sales_analyst")
-
-            return {
-                "next_agent": "sales_analyst"
-            }
-
-        # ----------------------------------------------
-        # F. SPECIFIC SQL QUESTIONS
-        # ----------------------------------------------
-
-        sql_keywords = [
-            "highest",
-            "lowest",
-            "average",
-            "avg",
-            "maximum",
-            "minimum",
-            "top",
-            "most",
-            "least",
-            "how many",
-            "count",
-            "calculate",
-            "sum",
-            "revenue",
-            "selling price",
-            "unit price",
-            "quantity",
-            "total units",
-            "percentage",
-            "compare",
-            "comparison",
-            "rank",
-            "for",
-            "where",
-            "filter",
-            "filtered",
-            "specific",
-            "matching",
-            "between",
-            "during",
-        ]
-
-        if any(
-            re.search(
-                r"\b" + re.escape(keyword) + r"\b",
-                query
-            )
-            for keyword in sql_keywords
-        ):
-
-            print("SUPERVISOR: Rule-based routing")
-            print("SUPERVISOR ROUTED TO: sql_agent")
-
-            return {
-                "next_agent": "sql_agent"
-            }
-
-        # ----------------------------------------------
-        # G. CHECK SALES DOMAIN CONTEXT
-        # ----------------------------------------------
-
-        sales_domain_keywords = [
-            "sales",
-            "sale",
-            "transaction",
-            "product",
-            "revenue",
-            "price",
-            "selling",
-            "units",
-            "quantity",
-            "region",
-            "sold",
-            "order",
-            "profit",
-            "dataset",
-            "data",
-        ]
-
-        has_sales_context = any(
-            re.search(
-                r"\b" + re.escape(keyword) + r"\b",
-                query
-            )
-            for keyword in sales_domain_keywords
+        return route_to(
+            "parallel_analysis",
+            "Combined multi-dimensional analysis requested."
         )
 
-        if not has_sales_context:
-
-            print("SUPERVISOR: Rule-based routing")
-            print("SUPERVISOR ROUTED TO: unsupported")
-
-            return {
-                "next_agent": "unsupported"
-            }
-
     # --------------------------------------------------
-    # 3. LLM-BASED SUPERVISOR
-    # Used for follow-up messages and unmatched requests.
+    # 4. SPECIFIC DATABASE QUESTIONS
     # --------------------------------------------------
 
-    chat_history = [
-        {
-            "role": message.type,
-            "content": message.content
-        }
-        for message in previous_messages[-6:]
+    specific_sql_patterns = [
+
+        r"\bwhich product\b.*\b(highest|lowest)\b.*\brevenue\b",
+        r"\bwhich product\b.*\b(top|most|least)\b.*\brevenue\b",
+        r"\b(highest|lowest)\s+revenue\s+product\b",
+        r"\bproduct\b.*\b(highest|lowest)\s+revenue\b",
+
+        r"\bwhich region\b.*\b(highest|lowest)\b.*\brevenue\b",
+        r"\bwhich region\b.*\b(top|most|least)\b.*\brevenue\b",
+        r"\b(highest|lowest)\s+revenue\s+region\b",
+
+        r"\baverage selling price\b",
+        r"\bavg selling price\b",
+        r"\baverage unit price\b",
+        r"\baverage price\b",
+
+        r"\bhow many\b.*\b(units|products|items)\b",
+        r"\bhow many\b.*\bsold\b",
+        r"\bunits sold\b",
+
+        r"\btotal revenue\b",
+        r"\btotal sales\b",
+        r"\bhighest revenue\b",
+        r"\blowest revenue\b",
+        r"\bmaximum revenue\b",
+        r"\bminimum revenue\b",
     ]
+
+    is_specific_sql_question = any(
+        re.search(pattern, query)
+        for pattern in specific_sql_patterns
+    )
+
+    if is_specific_sql_question:
+
+        return route_to(
+            "sql_agent",
+            "Specific database ranking, pricing or calculation requested."
+        )
+
+    # --------------------------------------------------
+    # 5. PARALLEL / GENERAL ANALYSIS
+    # --------------------------------------------------
+
+    # IMPORTANT:
+    # Check general natural-language analysis BEFORE
+    # broad sales analytics phrases.
+
+    analysis_patterns = [
+        r"\banaly[sz]e\b.*\bsales?\b",
+        r"\banaly[sz]e\b.*\bsales?\s+data\b",
+        r"\bsales?\s+data\s+analysis\b",
+        r"\banalysis\s+of\s+sales?\b",
+        r"\bcomprehensive\s+analysis\b",
+        r"\banaly[sz]e\b.*\boverall\b",
+        r"\banaly[sz]e\b.*\bdataset\b",
+        r"\banaly[sz]e\b.*\btransactions?\b",
+    ]
+
+    is_sales_analysis = any(
+        re.search(pattern, query)
+        for pattern in analysis_patterns
+    )
+
+    if is_sales_analysis:
+
+        return route_to(
+            "sales_analysis",
+            "Natural-language analysis of sales records requested."
+        )
+
+    # --------------------------------------------------
+    # 6. EXPLICIT SALES ANALYTICS REQUESTS
+    # --------------------------------------------------
+
+    analytics_phrases = [
+        "sales summary",
+        "sales dashboard",
+        "business insights",
+        "sales performance report",
+        "overall performance",
+        "overall sales",
+        "overall sales performance",
+        "business performance",
+        "revenue summary",
+        "sales overview",
+        "monthly sales",
+        "monthly revenue",
+        "monthly trends",
+        "product performance report",
+        "regional performance report",
+        "complete sales report",
+        "full sales report",
+        "executive summary",
+    ]
+
+    if matches_phrase(analytics_phrases):
+
+        return route_to(
+            "sales_analytics",
+            "Overall sales analytics report requested."
+        )
+
+    # --------------------------------------------------
+    # 7. REGION ANALYSIS
+    # --------------------------------------------------
+
+    region_phrases = [
+        "sales by region",
+        "sale by region",
+        "by region",
+        "per region",
+        "region-wise sales",
+        "regional sales",
+        "grouped by region",
+        "sales grouped by region",
+        "revenue by region",
+    ]
+
+    if matches_phrase(region_phrases):
+
+        return route_to(
+            "region_analyst",
+            "Regional sales breakdown requested."
+        )
+
+    # --------------------------------------------------
+    # 8. ALL SALES TRANSACTIONS
+    # --------------------------------------------------
+
+    all_sales_phrases = [
+        "all sales",
+        "all transactions",
+        "list all sales",
+        "display all sales",
+        "fetch all sales",
+        "show all sales",
+        "get all sales",
+        "all sales records",
+        "show me everything",
+        "show me all transactions",
+    ]
+
+    if matches_phrase(all_sales_phrases):
+
+        return route_to(
+            "sales_analyst",
+            "All sales transactions requested."
+        )
+
+    # --------------------------------------------------
+    # 9. SPECIFIC SQL INTENT
+    # --------------------------------------------------
+
+    sql_keywords = [
+        "highest",
+        "lowest",
+        "average",
+        "avg",
+        "maximum",
+        "minimum",
+        "top",
+        "most",
+        "least",
+        "how many",
+        "count",
+        "calculate",
+        "sum",
+        "revenue",
+        "selling price",
+        "unit price",
+        "quantity",
+        "total units",
+        "percentage",
+        "compare",
+        "comparison",
+        "rank",
+        "filter",
+        "filtered",
+        "specific",
+        "matching",
+        "between",
+        "during",
+    ]
+
+    has_sql_intent = any(
+        re.search(
+            r"\b" + re.escape(keyword) + r"\b",
+            query
+        )
+        for keyword in sql_keywords
+    )
+
+    if has_history and has_sql_intent:
+
+        return route_to(
+            "sql_agent",
+            "Contextual follow-up requires a database query."
+        )
+
+    # --------------------------------------------------
+    # 10. SALES DOMAIN VALIDATION
+    # --------------------------------------------------
+
+    sales_domain_keywords = [
+        "sales",
+        "sale",
+        "transaction",
+        "product",
+        "revenue",
+        "price",
+        "selling",
+        "units",
+        "quantity",
+        "region",
+        "sold",
+        "order",
+        "profit",
+        "dataset",
+        "data",
+    ]
+
+    has_sales_context = any(
+        re.search(
+            r"\b" + re.escape(keyword) + r"\b",
+            query
+        )
+        for keyword in sales_domain_keywords
+    )
+
+    if not has_sales_context and not has_history:
+
+        print("SUPERVISOR: Rule-based routing")
+        print("SUPERVISOR ROUTED TO: unsupported")
+
+        return {
+            "next_agent": "unsupported",
+            "clarification_required": False
+        }
+
+    # --------------------------------------------------
+    # 11. LLM-BASED SUPERVISOR
+    # --------------------------------------------------
+
+    chat_history = build_chat_history(
+        previous_messages,
+        limit=6
+    )
 
     prompt = f"""
 You are the supervisor of a multi-agent sales analytics system.
@@ -444,7 +661,7 @@ AVAILABLE AGENTS:
 
 3. sql_agent
    Handles specific questions, calculations, comparisons,
-   rankings and database queries.
+   rankings, pricing and database queries.
 
 4. sales_analysis
    Performs natural-language analysis of raw sales records.
@@ -452,37 +669,43 @@ AVAILABLE AGENTS:
 5. sales_analytics
    Retrieves aggregated sales KPIs, overall performance,
    monthly trends, product performance, regional performance
-   and deterministic business insights.
+   and business insights.
 
 6. parallel_analysis
-   Performs comprehensive multi-dimensional analysis involving
-   product performance, regional performance and cross-dimensional
-   business insights using multiple specialist agents.
+   Performs comprehensive multi-dimensional analysis.
 
 7. unsupported
-   Handles requests unrelated to the sales analytics system
-   and destructive database requests.
+   Handles requests unrelated to sales analytics.
 
 ROUTING RULES:
 
-- Use conversation history to understand follow-up questions.
-- Resolve references such as "it", "its", "that product",
-  "that region" and "what about the other one".
-- Use sql_agent for specific database questions.
-- Use sales_analytics for sales summaries, KPIs, dashboards,
-  monthly trends and general business insights.
-- Use sales_analysis for natural-language analysis of raw sales records.
-- Use parallel_analysis for combined product and regional analysis,
-  cross-dimensional insights or comprehensive multi-agent analysis.
-- Use sales_analyst only when the user requests all sales transactions.
-- Use region_analyst when the user requests regional sales data.
+- Specific product questions go to sql_agent.
+- Specific regional ranking questions go to sql_agent.
+- Average selling price questions go to sql_agent.
+- Units sold questions go to sql_agent.
+- Specific calculations and comparisons go to sql_agent.
+- Contextual follow-up questions requiring specific values go to sql_agent.
+- Use sales_analytics ONLY for overall reports, dashboards,
+  summaries, KPIs and broad business insights.
+- Use sales_analysis for natural-language analysis of raw records.
+- Use parallel_analysis for combined product and regional analysis.
+- Use sales_analyst only for all transaction requests.
+- Use region_analyst for grouped regional data.
 - Use unsupported for unrelated requests.
+
+CONTEXT RULES:
+
+- Resolve references such as it, its, that product and that region.
+- Use previous assistant answers to identify the correct entity.
+- Do not automatically assume the most recently mentioned entity
+  if the user explicitly refers to an earlier entity.
+- Do not confuse a specific question with a full report request.
+- Never answer the user yourself.
 - Never route destructive database requests to an execution agent.
-- Do not answer the user's question yourself.
 
 PREVIOUS CONVERSATION:
 
-{json.dumps(chat_history, default=str)}
+{json.dumps(chat_history, ensure_ascii=False, default=str)}
 
 CURRENT USER REQUEST:
 
@@ -517,9 +740,15 @@ Return only valid JSON:
 
     if next_agent not in allowed_agents:
 
-        raise ValueError(
-            f"Invalid supervisor route: {next_agent}"
+        logger.error(
+            "Invalid supervisor route returned by LLM: %s",
+            next_agent
         )
+
+        if has_sales_context or has_history:
+            next_agent = "sql_agent"
+        else:
+            next_agent = "unsupported"
 
     print("SUPERVISOR: LLM-based routing")
     print(f"SUPERVISOR ROUTED TO: {next_agent}")
@@ -529,7 +758,8 @@ Return only valid JSON:
     )
 
     return {
-        "next_agent": next_agent
+        "next_agent": next_agent,
+        "clarification_required": False
     }
 
 
@@ -570,13 +800,10 @@ async def sql_agent_node(state: AgentState):
     messages = state.get("messages", [])
     previous_messages = messages[:-1]
 
-    chat_history = [
-        {
-            "role": message.type,
-            "content": message.content
-        }
-        for message in previous_messages[-4:]
-    ]
+    chat_history = build_chat_history(
+        previous_messages,
+        limit=4
+    )
 
     result = await run_sql_agent(
         state["user_message"],
@@ -636,7 +863,6 @@ FORMAT:
     )
 
     try:
-
         analysis = parse_json_response(llm_response)
 
     except (ValueError, TypeError):
@@ -674,10 +900,6 @@ FORMAT:
 async def parallel_analysis_node(state: AgentState):
 
     print("\nSTARTING MULTI-AGENT COLLABORATION...")
-
-    # --------------------------------------------------
-    # STEP 1: COLLECT SOURCE DATA CONCURRENTLY
-    # --------------------------------------------------
 
     all_sales, regional_sales, product_sales, overall_totals = await asyncio.gather(
 
@@ -726,10 +948,6 @@ async def parallel_analysis_node(state: AgentState):
 
     print("SOURCE DATA COLLECTION COMPLETED.")
 
-    # --------------------------------------------------
-    # STEP 2: NORMALIZE SQL RESULTS
-    # --------------------------------------------------
-
     totals = overall_totals
 
     if isinstance(totals, list) and totals:
@@ -758,10 +976,6 @@ async def parallel_analysis_node(state: AgentState):
     if not isinstance(regional_sales, list):
         regional_sales = []
 
-    # --------------------------------------------------
-    # STEP 3: DETERMINISTIC PRODUCT FINDINGS
-    # --------------------------------------------------
-
     top_product_data = (
         max(
             product_sales,
@@ -779,13 +993,9 @@ async def parallel_analysis_node(state: AgentState):
     )
 
     product_fallback = {
-        "top_product": top_product_data.get(
-            "product",
-            "Unknown"
-        ),
+        "top_product": top_product_data.get("product", "Unknown"),
         "highest_volume_product": highest_volume_product.get(
-            "product",
-            "Unknown"
+            "product", "Unknown"
         ),
         "product_insights": [
             (
@@ -806,10 +1016,6 @@ async def parallel_analysis_node(state: AgentState):
             )
         ] if product_sales else []
     }
-
-    # --------------------------------------------------
-    # STEP 4: DETERMINISTIC REGIONAL FINDINGS
-    # --------------------------------------------------
 
     def get_region_revenue(item):
 
@@ -845,13 +1051,9 @@ async def parallel_analysis_node(state: AgentState):
     )
 
     region_fallback = {
-        "top_region": top_region_data.get(
-            "region",
-            "Unknown"
-        ),
+        "top_region": top_region_data.get("region", "Unknown"),
         "highest_volume_region": highest_volume_region.get(
-            "region",
-            "Unknown"
+            "region", "Unknown"
         ),
         "regional_insights": [
             (
@@ -871,7 +1073,7 @@ async def parallel_analysis_node(state: AgentState):
     }
 
     # --------------------------------------------------
-    # STEP 5: PRODUCT ANALYST
+    # PRODUCT ANALYST
     # --------------------------------------------------
 
     async def product_analyst():
@@ -927,7 +1129,7 @@ Format:
             return product_fallback
 
     # --------------------------------------------------
-    # STEP 6: REGIONAL ANALYST
+    # REGIONAL ANALYST
     # --------------------------------------------------
 
     async def region_analyst():
@@ -983,7 +1185,7 @@ Format:
             return region_fallback
 
     # --------------------------------------------------
-    # STEP 7: SQL ANALYST
+    # SQL ANALYST
     # --------------------------------------------------
 
     async def sql_analyst():
@@ -997,7 +1199,7 @@ Format:
         }
 
     # --------------------------------------------------
-    # STEP 8: EXECUTE SPECIALISTS CONCURRENTLY
+    # EXECUTE SPECIALISTS CONCURRENTLY
     # --------------------------------------------------
 
     product_findings, region_findings, sql_findings = await asyncio.gather(
@@ -1007,11 +1209,6 @@ Format:
     )
 
     print("\nALL SPECIALIST AGENTS COMPLETED.")
-
-    # --------------------------------------------------
-    # STEP 9: FINAL SYNTHESIS
-    # --------------------------------------------------
-
     print("\nFINAL SYNTHESIS STARTED...")
 
     synthesis_prompt = f"""
@@ -1078,16 +1275,6 @@ Required JSON:
             0
         ) or 0
 
-        product_name = top_product_data.get(
-            "product",
-            "Unknown"
-        )
-
-        region_name = top_region_data.get(
-            "region",
-            "Unknown"
-        )
-
         final_analysis = {
             "overall_performance": (
                 f"The business recorded INR {total_revenue:,.2f} "
@@ -1099,8 +1286,8 @@ Required JSON:
             "total_units": total_units,
             "total_revenue": total_revenue,
             "average_revenue_per_unit": average_revenue,
-            "top_product": product_name,
-            "top_region": region_name,
+            "top_product": top_product_data.get("product", "Unknown"),
+            "top_region": top_region_data.get("region", "Unknown"),
             "insights": (
                 product_findings.get("product_insights", [])
                 + region_findings.get("regional_insights", [])
@@ -1112,7 +1299,7 @@ Required JSON:
         }
 
     # --------------------------------------------------
-    # STEP 10: ENFORCE SQL-VERIFIED NUMBERS
+    # ENFORCE SQL-VERIFIED NUMBERS
     # --------------------------------------------------
 
     final_analysis.update({
@@ -1122,18 +1309,12 @@ Required JSON:
         "average_revenue_per_unit": totals.get(
             "average_revenue_per_unit"
         ),
-        "top_product": top_product_data.get(
-            "product",
-            "Unknown"
-        ),
-        "top_region": top_region_data.get(
-            "region",
-            "Unknown"
-        )
+        "top_product": top_product_data.get("product", "Unknown"),
+        "top_region": top_region_data.get("region", "Unknown")
     })
 
     # --------------------------------------------------
-    # STEP 11: STANDARDIZE INR CURRENCY FORMATTING
+    # STANDARDIZE INR CURRENCY FORMATTING
     # --------------------------------------------------
 
     if isinstance(final_analysis.get("overall_performance"), str):
@@ -1186,10 +1367,6 @@ def response_node(state: AgentState):
 
     else:
 
-        # ------------------------------------------
-        # SALES ANALYST
-        # ------------------------------------------
-
         if agent == "sales_analyst":
 
             sales_data = (
@@ -1206,10 +1383,6 @@ def response_node(state: AgentState):
             data = sales_data
             total_records = len(sales_data)
             generated_sql = None
-
-        # ------------------------------------------
-        # REGION ANALYST
-        # ------------------------------------------
 
         elif agent == "region_analyst":
 
@@ -1228,10 +1401,6 @@ def response_node(state: AgentState):
             total_records = len(region_data)
             generated_sql = None
 
-        # ------------------------------------------
-        # SQL AGENT
-        # ------------------------------------------
-
         elif agent == "sql_agent":
 
             answer = result.get(
@@ -1248,40 +1417,68 @@ def response_node(state: AgentState):
 
             generated_sql = result.get("generated_sql")
 
-        # ------------------------------------------
-        # SALES ANALYTICS
-        # ------------------------------------------
-
         elif agent == "sales_analytics":
 
-            overall = result.get("overall", {})
-
-            total_revenue = overall.get(
-                "total_revenue", 0
-            ) or 0
-
-            total_transactions = overall.get(
-                "total_transactions", 0
-            ) or 0
-
-            total_units = overall.get(
-                "total_units_sold", 0
-            ) or 0
-
-            answer = (
-                f"Sales analytics completed. "
-                f"Total revenue: INR {total_revenue:,.2f} "
-                f"across {total_transactions} transactions, "
-                f"with {total_units} units sold."
+            analytics_data = result.get(
+                "analytics_data", {}
             )
 
-            data = result
+            business_analysis = result.get(
+                "business_analysis", {}
+            )
+
+            overall = analytics_data.get("overall", {})
+
+            total_revenue = overall.get("total_revenue", 0) or 0
+            total_transactions = overall.get("total_transactions", 0) or 0
+            total_units = overall.get("total_units_sold", 0) or 0
+
+            executive_summary = business_analysis.get(
+                "executive_summary",
+                "Sales analytics completed."
+            )
+
+            key_findings = business_analysis.get("key_findings", [])
+            risks = business_analysis.get("risks", [])
+            recommendations = business_analysis.get("recommendations", [])
+
+            answer_parts = [
+                executive_summary,
+                "",
+                (
+                    f"Total revenue: INR {total_revenue:,.2f}"
+                    f" | Transactions: {total_transactions}"
+                    f" | Units sold: {total_units}"
+                )
+            ]
+
+            if key_findings:
+                answer_parts.extend(["", "Key Findings:"])
+                answer_parts.extend(
+                    f"- {finding}" for finding in key_findings
+                )
+
+            if risks:
+                answer_parts.extend(["", "Business Risks:"])
+                answer_parts.extend(
+                    f"- {risk}" for risk in risks
+                )
+
+            if recommendations:
+                answer_parts.extend(["", "Recommendations:"])
+                answer_parts.extend(
+                    f"- {recommendation}" for recommendation in recommendations
+                )
+
+            answer = "\n".join(answer_parts)
+
+            data = {
+                **analytics_data,
+                "business_analysis": business_analysis
+            }
+
             total_records = total_transactions
             generated_sql = None
-
-        # ------------------------------------------
-        # SALES ANALYSIS
-        # ------------------------------------------
 
         elif agent == "sales_analysis":
 
@@ -1298,10 +1495,6 @@ def response_node(state: AgentState):
 
             generated_sql = None
 
-        # ------------------------------------------
-        # PARALLEL ANALYSIS
-        # ------------------------------------------
-
         elif agent == "parallel_analysis":
 
             answer = result.get(
@@ -1310,17 +1503,8 @@ def response_node(state: AgentState):
             )
 
             data = result
-
-            total_records = result.get(
-                "total_records",
-                0
-            )
-
+            total_records = result.get("total_records", 0)
             generated_sql = None
-
-        # ------------------------------------------
-        # FALLBACK
-        # ------------------------------------------
 
         else:
 
@@ -1329,16 +1513,10 @@ def response_node(state: AgentState):
             data = result
 
             total_records = (
-                len(data)
-                if isinstance(data, list)
-                else 0
+                len(data) if isinstance(data, list) else 0
             )
 
             generated_sql = None
-
-        # ------------------------------------------
-        # STANDARDIZED RESPONSE
-        # ------------------------------------------
 
         response = {
             "answer": answer,
@@ -1370,15 +1548,37 @@ def response_node(state: AgentState):
 
 async def unsupported_node(state: AgentState):
 
-    response = {
-        "answer": (
+    clarification_required = state.get(
+        "clarification_required",
+        False
+    )
+
+    if clarification_required:
+
+        answer = (
+            "I need a little more context to answer that. "
+            "Which product or region are you referring to? "
+            "For example: Laptop, Mobile, Tablet, "
+            "North, South, East, or West."
+        )
+
+        agent = "clarification"
+
+    else:
+
+        answer = (
             "I can currently answer questions about sales, "
             "revenue, products, and regions. "
             "Please ask me a sales-related question."
-        ),
+        )
+
+        agent = "unsupported"
+
+    response = {
+        "answer": answer,
         "data": None,
         "metadata": {
-            "agent": "unsupported",
+            "agent": agent,
             "total_records": 0,
             "generated_sql": None
         }
