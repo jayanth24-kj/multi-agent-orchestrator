@@ -1,0 +1,314 @@
+
+from uuid import UUID
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+@pytest.fixture
+def client():
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+# --------------------------------------------------
+# Root and health endpoint tests
+# --------------------------------------------------
+
+def test_root_endpoint(client):
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": "Multi-Agent Orchestrator is running!",
+        "status": "healthy"
+    }
+
+
+def test_health_endpoint(client):
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "OK"}
+
+
+# --------------------------------------------------
+# Chat API tests
+# --------------------------------------------------
+
+def test_chat_success(client, monkeypatch):
+
+    async def mock_process_chat_message(message, conversation_id):
+        return {
+            "user_message": message,
+            "conversation_id": conversation_id,
+            "response": {
+                "answer": "Laptop has the highest revenue.",
+                "data": {"product": "Laptop"},
+                "metadata": {"agent": "sql_agent"}
+            },
+            "provider_usage": {"sql_agent": "groq"},
+            "status": "success"
+        }
+
+    monkeypatch.setattr(
+        "app.routers.chat.process_chat_message",
+        mock_process_chat_message
+    )
+
+    response = client.post(
+        "/chat",
+        json={
+            "message": "Which product has the highest revenue?",
+            "conversation_id": "test-conversation-123"
+        }
+    )
+
+    assert response.status_code == 200
+
+    result = response.json()
+
+    assert result["status"] == "success"
+    assert result["user_message"] == "Which product has the highest revenue?"
+    assert result["conversation_id"] == "test-conversation-123"
+    assert result["response"]["metadata"]["agent"] == "sql_agent"
+
+
+def test_chat_generates_conversation_id(client, monkeypatch):
+
+    async def mock_process_chat_message(message, conversation_id):
+        return {
+            "user_message": message,
+            "conversation_id": conversation_id,
+            "response": {
+                "answer": "Sales summary generated.",
+                "data": None,
+                "metadata": {"agent": "sales_analytics"}
+            },
+            "provider_usage": {},
+            "status": "success"
+        }
+
+    monkeypatch.setattr(
+        "app.routers.chat.process_chat_message",
+        mock_process_chat_message
+    )
+
+    response = client.post(
+        "/chat",
+        json={"message": "Give me the sales summary"}
+    )
+
+    assert response.status_code == 200
+
+    conversation_id = response.json()["conversation_id"]
+
+    assert conversation_id
+    UUID(conversation_id)
+
+
+def test_chat_preserves_existing_conversation_id(client, monkeypatch):
+
+    received = {}
+
+    async def mock_process_chat_message(message, conversation_id):
+        received["message"] = message
+        received["conversation_id"] = conversation_id
+
+        return {
+            "user_message": message,
+            "conversation_id": conversation_id,
+            "response": {
+                "answer": "Laptop sold 35 units.",
+                "data": None,
+                "metadata": {"agent": "sql_agent"}
+            },
+            "provider_usage": {},
+            "status": "success"
+        }
+
+    monkeypatch.setattr(
+        "app.routers.chat.process_chat_message",
+        mock_process_chat_message
+    )
+
+    response = client.post(
+        "/chat",
+        json={
+            "message": "How many units were sold?",
+            "conversation_id": "existing-conversation-456"
+        }
+    )
+
+    assert response.status_code == 200
+    assert received["conversation_id"] == "existing-conversation-456"
+    assert response.json()["conversation_id"] == "existing-conversation-456"
+
+
+def test_chat_rejects_empty_message(client):
+
+    response = client.post(
+        "/chat",
+        json={"message": ""}
+    )
+
+    assert response.status_code == 422
+
+
+def test_chat_rejects_whitespace_message(client):
+
+    response = client.post(
+        "/chat",
+        json={"message": "   "}
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == (
+        "Message cannot contain only whitespace"
+    )
+
+
+def test_chat_rejects_message_over_2000_characters(client):
+
+    response = client.post(
+        "/chat",
+        json={"message": "a" * 2001}
+    )
+
+    assert response.status_code == 422
+
+
+def test_chat_returns_500_when_workflow_fails(client, monkeypatch):
+
+    async def mock_process_chat_message(message, conversation_id):
+        return {
+            "user_message": message,
+            "conversation_id": conversation_id,
+            "response": {
+                "answer": "Sorry, I couldn't process your request.",
+                "data": None,
+                "metadata": {"agent": "error"}
+            },
+            "provider_usage": {},
+            "status": "error"
+        }
+
+    monkeypatch.setattr(
+        "app.routers.chat.process_chat_message",
+        mock_process_chat_message
+    )
+
+    response = client.post(
+        "/chat",
+        json={"message": "Analyze the sales data"}
+    )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == (
+        "Sorry, I couldn't process your request."
+    )
+
+
+# --------------------------------------------------
+# Sales analytics API tests
+# --------------------------------------------------
+
+def test_sales_summary_success(client, monkeypatch):
+
+    expected_result = {
+        "total_revenue": 4067000,
+        "total_transactions": 10,
+        "total_units_sold": 147
+    }
+
+    def mock_get_sales_summary(**kwargs):
+        return expected_result
+
+    monkeypatch.setattr(
+        "app.routers.analytics.get_sales_summary",
+        mock_get_sales_summary
+    )
+
+    response = client.get("/analytics/sales-summary")
+
+    assert response.status_code == 200
+    assert response.json() == expected_result
+
+
+def test_sales_summary_with_filters(client, monkeypatch):
+
+    received = {}
+
+    def mock_get_sales_summary(**kwargs):
+        received.update(kwargs)
+        return {"total_revenue": 100000}
+
+    monkeypatch.setattr(
+        "app.routers.analytics.get_sales_summary",
+        mock_get_sales_summary
+    )
+
+    response = client.get(
+        "/analytics/sales-summary",
+        params={
+            "start_date": "2026-01-01",
+            "end_date": "2026-12-31",
+            "product": "Laptop",
+            "region": "North"
+        }
+    )
+
+    assert response.status_code == 200
+
+    assert received == {
+        "start_date": "2026-01-01",
+        "end_date": "2026-12-31",
+        "product": "Laptop",
+        "region": "North"
+    }
+
+
+def test_sales_summary_rejects_invalid_date_range(client):
+
+    response = client.get(
+        "/analytics/sales-summary",
+        params={
+            "start_date": "2026-12-31",
+            "end_date": "2026-01-01"
+        }
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == (
+        "start_date cannot be after end_date"
+    )
+
+
+def test_sales_summary_rejects_invalid_date_format(client):
+
+    response = client.get(
+        "/analytics/sales-summary",
+        params={"start_date": "invalid-date"}
+    )
+
+    assert response.status_code == 422
+
+
+def test_sales_summary_handles_service_failure(client, monkeypatch):
+
+    def mock_get_sales_summary(**kwargs):
+        raise RuntimeError("Database connection failed")
+
+    monkeypatch.setattr(
+        "app.routers.analytics.get_sales_summary",
+        mock_get_sales_summary
+    )
+
+    response = client.get("/analytics/sales-summary")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == (
+        "Unable to retrieve sales analytics"
+    )

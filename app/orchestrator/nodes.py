@@ -4,6 +4,7 @@ import json
 import asyncio
 import re
 import logging
+import time
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -111,6 +112,13 @@ async def call_mcp_tool(
     arguments: dict | None = None
 ):
 
+    tool_start = time.perf_counter()
+
+    logger.info(
+        "MCP tool started | tool=%s",
+        tool_name
+    )
+
     try:
 
         async with stdio_client(server_params) as (read, write):
@@ -149,15 +157,28 @@ async def call_mcp_tool(
                     )
 
                 if len(parsed_results) == 1:
-                    return parsed_results[0]
+                    tool_result = parsed_results[0]
+                else:
+                    tool_result = parsed_results
 
-                return parsed_results
+                duration = time.perf_counter() - tool_start
+
+                logger.info(
+                    "MCP tool completed | tool=%s | duration=%.3fs",
+                    tool_name,
+                    duration
+                )
+
+                return tool_result
 
     except Exception as exc:
 
+        duration = time.perf_counter() - tool_start
+
         logger.exception(
-            "MCP communication failed for tool: %s",
-            tool_name
+            "MCP tool failed | tool=%s | duration=%.3fs",
+            tool_name,
+            duration
         )
 
         raise RuntimeError(
@@ -170,6 +191,10 @@ async def call_mcp_tool(
 # --------------------------------------------------
 
 async def sales_analytics_node(state: AgentState):
+
+    node_start = time.perf_counter()
+
+    logger.info("Sales analytics agent started")
 
     analytics_data = await asyncio.to_thread(
         get_sales_summary
@@ -233,11 +258,10 @@ Return valid JSON.
 
         business_analysis = parse_json_response(response)
 
-    except Exception as error:
+    except Exception:
 
         logger.exception(
-            "Sales analytics LLM analysis failed: %s",
-            error
+            "Sales analytics LLM analysis failed"
         )
 
         business_analysis = {
@@ -250,6 +274,11 @@ Return valid JSON.
             "risks": [],
             "recommendations": []
         }
+
+    logger.info(
+        "Sales analytics agent completed | duration=%.3fs",
+        time.perf_counter() - node_start
+    )
 
     return {
         "tool_result": {
@@ -265,6 +294,8 @@ Return valid JSON.
 
 async def supervisor_node(state: AgentState):
 
+    node_start = time.perf_counter()
+
     user_message = state["user_message"].strip()
     query = user_message.lower()
 
@@ -272,6 +303,11 @@ async def supervisor_node(state: AgentState):
     previous_messages = messages[:-1]
 
     has_history = len(previous_messages) > 0
+
+    logger.info(
+        "Supervisor started | conversation_history=%s",
+        has_history
+    )
 
     def matches_phrase(phrases):
 
@@ -285,9 +321,12 @@ async def supervisor_node(state: AgentState):
 
     def route_to(agent_name, reason):
 
-        print("SUPERVISOR: Rule-based routing")
-        print(f"SUPERVISOR ROUTED TO: {agent_name}")
-        print(f"ROUTING REASON: {reason}")
+        logger.info(
+            "Supervisor selected | agent=%s | reason=%s | duration=%.3fs",
+            agent_name,
+            reason,
+            time.perf_counter() - node_start
+        )
 
         return {
             "next_agent": agent_name,
@@ -317,8 +356,9 @@ async def supervisor_node(state: AgentState):
         for keyword in destructive_keywords
     ):
 
-        print("SUPERVISOR: Destructive request blocked")
-        print("SUPERVISOR ROUTED TO: unsupported")
+        logger.warning(
+            "Supervisor blocked destructive request | agent=unsupported"
+        )
 
         return {
             "next_agent": "unsupported",
@@ -354,10 +394,9 @@ async def supervisor_node(state: AgentState):
 
     if not has_history and has_ambiguous_reference:
 
-        print(
-            "SUPERVISOR: Ambiguous reference without conversation history"
+        logger.warning(
+            "Supervisor requires clarification | reason=ambiguous_reference_without_history"
         )
-        print("SUPERVISOR ROUTED TO: unsupported")
 
         return {
             "next_agent": "unsupported",
@@ -440,10 +479,6 @@ async def supervisor_node(state: AgentState):
     # --------------------------------------------------
     # 5. PARALLEL / GENERAL ANALYSIS
     # --------------------------------------------------
-
-    # IMPORTANT:
-    # Check general natural-language analysis BEFORE
-    # broad sales analytics phrases.
 
     analysis_patterns = [
         r"\banaly[sz]e\b.*\bsales?\b",
@@ -629,8 +664,9 @@ async def supervisor_node(state: AgentState):
 
     if not has_sales_context and not has_history:
 
-        print("SUPERVISOR: Rule-based routing")
-        print("SUPERVISOR ROUTED TO: unsupported")
+        logger.info(
+            "Supervisor rejected unrelated request | agent=unsupported"
+        )
 
         return {
             "next_agent": "unsupported",
@@ -640,6 +676,8 @@ async def supervisor_node(state: AgentState):
     # --------------------------------------------------
     # 11. LLM-BASED SUPERVISOR
     # --------------------------------------------------
+
+    logger.info("Supervisor using LLM-based routing")
 
     chat_history = build_chat_history(
         previous_messages,
@@ -750,11 +788,11 @@ Return only valid JSON:
         else:
             next_agent = "unsupported"
 
-    print("SUPERVISOR: LLM-based routing")
-    print(f"SUPERVISOR ROUTED TO: {next_agent}")
-    print(
-        f"ROUTING REASON: "
-        f"{result.get('reason', 'Not provided')}"
+    logger.info(
+        "Supervisor selected | routing_type=llm | agent=%s | reason=%s | duration=%.3fs",
+        next_agent,
+        result.get("reason", "Not provided"),
+        time.perf_counter() - node_start
     )
 
     return {
@@ -769,7 +807,11 @@ Return only valid JSON:
 
 async def sales_analyst_node(state: AgentState):
 
+    logger.info("Sales analyst agent started")
+
     sales_data = await call_mcp_tool("fetch_all_sales")
+
+    logger.info("Sales analyst agent completed")
 
     return {
         "tool_result": sales_data
@@ -782,9 +824,13 @@ async def sales_analyst_node(state: AgentState):
 
 async def region_analyst_node(state: AgentState):
 
+    logger.info("Region analyst agent started")
+
     regional_data = await call_mcp_tool(
         "fetch_sales_by_region"
     )
+
+    logger.info("Region analyst agent completed")
 
     return {
         "tool_result": regional_data
@@ -796,6 +842,10 @@ async def region_analyst_node(state: AgentState):
 # --------------------------------------------------
 
 async def sql_agent_node(state: AgentState):
+
+    node_start = time.perf_counter()
+
+    logger.info("SQL agent started")
 
     messages = state.get("messages", [])
     previous_messages = messages[:-1]
@@ -810,6 +860,11 @@ async def sql_agent_node(state: AgentState):
         chat_history
     )
 
+    logger.info(
+        "SQL agent completed | duration=%.3fs",
+        time.perf_counter() - node_start
+    )
+
     return {
         "tool_result": result
     }
@@ -820,6 +875,10 @@ async def sql_agent_node(state: AgentState):
 # --------------------------------------------------
 
 async def sales_analysis_node(state: AgentState):
+
+    node_start = time.perf_counter()
+
+    logger.info("Sales analysis agent started")
 
     sales_data = await call_mcp_tool("fetch_all_sales")
 
@@ -867,6 +926,10 @@ FORMAT:
 
     except (ValueError, TypeError):
 
+        logger.warning(
+            "Sales analysis returned invalid JSON | using raw LLM response"
+        )
+
         analysis = {
             "answer": llm_response,
             "key_findings": [],
@@ -888,6 +951,11 @@ FORMAT:
             for item in analysis["key_findings"]
         ]
 
+    logger.info(
+        "Sales analysis agent completed | duration=%.3fs",
+        time.perf_counter() - node_start
+    )
+
     return {
         "tool_result": analysis
     }
@@ -899,7 +967,13 @@ FORMAT:
 
 async def parallel_analysis_node(state: AgentState):
 
-    print("\nSTARTING MULTI-AGENT COLLABORATION...")
+    node_start = time.perf_counter()
+
+    logger.info("Parallel analysis started")
+
+    logger.info(
+        "Collecting source data | agents=mcp_sales,mcp_region,sql_product,sql_totals"
+    )
 
     all_sales, regional_sales, product_sales, overall_totals = await asyncio.gather(
 
@@ -946,7 +1020,7 @@ async def parallel_analysis_node(state: AgentState):
         )
     )
 
-    print("SOURCE DATA COLLECTION COMPLETED.")
+    logger.info("Parallel source data collection completed")
 
     totals = overall_totals
 
@@ -1078,7 +1152,7 @@ async def parallel_analysis_node(state: AgentState):
 
     async def product_analyst():
 
-        print("PRODUCT ANALYST: Analyzing product performance...")
+        logger.info("Product analyst started")
 
         prompt = f"""
 You are a Product Sales Analyst.
@@ -1119,12 +1193,15 @@ Format:
             if not isinstance(parsed, dict):
                 raise ValueError("Invalid product analysis")
 
+            logger.info("Product analyst completed")
+
             return parsed
 
-        except Exception as error:
+        except Exception:
 
-            print(f"PRODUCT ANALYST LLM FAILED: {error}")
-            print("Using SQL-based product fallback.")
+            logger.exception(
+                "Product analyst LLM failed | using SQL-based fallback"
+            )
 
             return product_fallback
 
@@ -1134,7 +1211,7 @@ Format:
 
     async def region_analyst():
 
-        print("REGIONAL ANALYST: Analyzing regional performance...")
+        logger.info("Regional analyst started")
 
         prompt = f"""
 You are a Regional Sales Analyst.
@@ -1175,12 +1252,15 @@ Format:
             if not isinstance(parsed, dict):
                 raise ValueError("Invalid regional analysis")
 
+            logger.info("Regional analyst completed")
+
             return parsed
 
-        except Exception as error:
+        except Exception:
 
-            print(f"REGIONAL ANALYST LLM FAILED: {error}")
-            print("Using SQL-based regional fallback.")
+            logger.exception(
+                "Regional analyst LLM failed | using SQL-based fallback"
+            )
 
             return region_fallback
 
@@ -1190,17 +1270,23 @@ Format:
 
     async def sql_analyst():
 
-        print("SQL ANALYST: Validating numerical findings...")
+        logger.info("SQL analyst validation started")
 
-        return {
+        result = {
             "validated_totals": totals,
             "product_totals": product_sales,
             "regional_totals": regional_sales
         }
 
+        logger.info("SQL analyst validation completed")
+
+        return result
+
     # --------------------------------------------------
     # EXECUTE SPECIALISTS CONCURRENTLY
     # --------------------------------------------------
+
+    logger.info("Executing specialist agents concurrently")
 
     product_findings, region_findings, sql_findings = await asyncio.gather(
         product_analyst(),
@@ -1208,8 +1294,9 @@ Format:
         sql_analyst()
     )
 
-    print("\nALL SPECIALIST AGENTS COMPLETED.")
-    print("\nFINAL SYNTHESIS STARTED...")
+    logger.info("All specialist agents completed")
+
+    logger.info("Final synthesis started")
 
     synthesis_prompt = f"""
 You are the Lead Business Analyst.
@@ -1259,12 +1346,13 @@ Required JSON:
 
         final_analysis = parse_json_response(final_result)
 
-        print("LLM FINAL SYNTHESIS COMPLETED.")
+        logger.info("LLM final synthesis completed")
 
-    except Exception as error:
+    except Exception:
 
-        print(f"FINAL SYNTHESIS LLM FAILED: {error}")
-        print("USING DETERMINISTIC FINAL SYNTHESIS.")
+        logger.exception(
+            "Final synthesis LLM failed | using deterministic fallback"
+        )
 
         total_records = totals.get("total_records", 0) or 0
         total_units = totals.get("total_units", 0) or 0
@@ -1336,8 +1424,14 @@ Required JSON:
                 for item in final_analysis[field]
             ]
 
-    print("INR CURRENCY FORMATTING COMPLETED.")
-    print("FINAL SYNTHESIS COMPLETED.")
+    logger.info(
+        "INR currency formatting completed"
+    )
+
+    logger.info(
+        "Parallel analysis completed | duration=%.3fs",
+        time.perf_counter() - node_start
+    )
 
     return {
         "tool_result": final_analysis
@@ -1352,6 +1446,11 @@ def response_node(state: AgentState):
 
     result = state.get("tool_result")
     agent = state.get("next_agent", "unknown")
+
+    logger.info(
+        "Building standardized response | agent=%s",
+        agent
+    )
 
     if not result:
 
@@ -1528,6 +1627,12 @@ def response_node(state: AgentState):
             }
         }
 
+    logger.info(
+        "Standardized response created | agent=%s | total_records=%s",
+        agent,
+        response.get("metadata", {}).get("total_records", 0)
+    )
+
     return {
         "final_response": response,
         "messages": [
@@ -1564,6 +1669,10 @@ async def unsupported_node(state: AgentState):
 
         agent = "clarification"
 
+        logger.info(
+            "Clarification response generated"
+        )
+
     else:
 
         answer = (
@@ -1573,6 +1682,10 @@ async def unsupported_node(state: AgentState):
         )
 
         agent = "unsupported"
+
+        logger.info(
+            "Unsupported request response generated"
+        )
 
     response = {
         "answer": answer,

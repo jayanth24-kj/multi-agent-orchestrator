@@ -1,9 +1,14 @@
+import logging
+import time
+
 from app.config import settings
+
 from langchain_core.messages import HumanMessage
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from app.orchestrator.state import AgentState
+
 from app.llm.provider import (
     start_provider_tracking,
     get_provider_usage
@@ -22,8 +27,15 @@ from app.orchestrator.nodes import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 CHECKPOINT_DB = settings.DATA_DIR / "checkpoints.sqlite"
 
+
+# --------------------------------------------------
+# WORKFLOW GRAPH
+# --------------------------------------------------
 
 workflow = StateGraph(AgentState)
 
@@ -42,6 +54,10 @@ workflow.add_node(
 workflow.add_node("response", response_node)
 workflow.add_node("unsupported", unsupported_node)
 
+
+# --------------------------------------------------
+# GRAPH EDGES
+# --------------------------------------------------
 
 workflow.add_edge(START, "supervisor")
 
@@ -70,40 +86,101 @@ workflow.add_edge("response", END)
 workflow.add_edge("unsupported", END)
 
 
+# --------------------------------------------------
+# WORKFLOW EXECUTION
+# --------------------------------------------------
+
 async def run_workflow(
     user_message: str,
     conversation_id: str = "default"
 ):
 
-    # Start fresh tracking for this chat request.
+    workflow_start = time.perf_counter()
+
+    logger.info(
+        "Workflow started | conversation_id=%s",
+        conversation_id
+    )
+
+    # Start fresh provider tracking for this request.
     start_provider_tracking()
 
-    async with AsyncSqliteSaver.from_conn_string(
-        str(CHECKPOINT_DB)
-    ) as checkpointer:
+    try:
 
-        app_graph = workflow.compile(
-            checkpointer=checkpointer
+        async with AsyncSqliteSaver.from_conn_string(
+            str(CHECKPOINT_DB)
+        ) as checkpointer:
+
+            app_graph = workflow.compile(
+                checkpointer=checkpointer
+            )
+
+            result = await app_graph.ainvoke(
+                {
+                    "messages": [
+                        HumanMessage(content=user_message)
+                    ],
+                    "user_message": user_message,
+                    "next_agent": "",
+                    "tool_result": None,
+                    "final_response": {}
+                },
+                config={
+                    "configurable": {
+                        "thread_id": conversation_id
+                    }
+                }
+            )
+
+        execution_time = (
+            time.perf_counter() - workflow_start
         )
 
-        result = await app_graph.ainvoke(
-            {
-                "messages": [
-                    HumanMessage(content=user_message)
-                ],
-                "user_message": user_message,
-                "next_agent": "",
-                "tool_result": None,
-                "final_response": {}
-            },
-            config={
-                "configurable": {
-                    "thread_id": conversation_id
-                }
-            }
+        selected_agent = result.get(
+            "next_agent",
+            "unknown"
+        )
+
+        provider_usage = get_provider_usage()
+
+        logger.info(
+            (
+                "Workflow completed | "
+                "conversation_id=%s | "
+                "agent=%s | "
+                "duration=%.3fs | "
+                "status=success"
+            ),
+            conversation_id,
+            selected_agent,
+            execution_time
+        )
+
+        logger.info(
+            "Provider usage | conversation_id=%s | usage=%s",
+            conversation_id,
+            provider_usage
         )
 
         return {
             "response": result["final_response"],
-            "provider_usage": get_provider_usage()
+            "provider_usage": provider_usage
         }
+
+    except Exception:
+
+        execution_time = (
+            time.perf_counter() - workflow_start
+        )
+
+        logger.exception(
+            (
+                "Workflow failed | "
+                "conversation_id=%s | "
+                "duration=%.3fs"
+            ),
+            conversation_id,
+            execution_time
+        )
+
+        raise
