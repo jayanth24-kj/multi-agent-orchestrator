@@ -14,6 +14,7 @@ from app.orchestrator.nodes import (
     sales_analyst_node,
     region_analyst_node,
     sales_analysis_node,
+    sales_analytics_node,
     sql_agent_node,
     parallel_analysis_node,
     response_node,
@@ -30,6 +31,7 @@ workflow.add_node("supervisor", supervisor_node)
 workflow.add_node("sales_analyst", sales_analyst_node)
 workflow.add_node("region_analyst", region_analyst_node)
 workflow.add_node("sales_analysis", sales_analysis_node)
+workflow.add_node("sales_analytics", sales_analytics_node)
 workflow.add_node("sql_agent", sql_agent_node)
 
 workflow.add_node(
@@ -50,6 +52,7 @@ workflow.add_conditional_edges(
         "sales_analyst": "sales_analyst",
         "region_analyst": "region_analyst",
         "sales_analysis": "sales_analysis",
+        "sales_analytics": "sales_analytics",
         "sql_agent": "sql_agent",
         "parallel_analysis": "parallel_analysis",
         "unsupported": "unsupported"
@@ -59,6 +62,7 @@ workflow.add_conditional_edges(
 workflow.add_edge("sales_analyst", "response")
 workflow.add_edge("region_analyst", "response")
 workflow.add_edge("sales_analysis", "response")
+workflow.add_edge("sales_analytics", "response")
 workflow.add_edge("sql_agent", "response")
 workflow.add_edge("parallel_analysis", "response")
 
