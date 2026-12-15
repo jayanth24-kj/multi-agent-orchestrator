@@ -154,8 +154,23 @@ async def run_sql_agent(
                 )
 
                 if result.isError:
+                    error_messages = [
+                        item.text
+                        for item in result.content
+                        if hasattr(item, "text")
+                    ]
+
+                    error_detail = "\n".join(error_messages)
+
+                    logger.error(
+                        "MCP tool execution returned an error. "
+                        "Generated SQL: %s | MCP Error: %s",
+                        sql_query,
+                        error_detail or "No error details returned"
+                    )
+
                     raise RuntimeError(
-                        "MCP SQL execution failed"
+                        f"MCP SQL execution failed: {error_detail}"
                     )
 
                 query_results = []
@@ -182,7 +197,7 @@ async def run_sql_agent(
         )
 
         raise RuntimeError(
-            "Unable to execute the generated SQL query."
+            f"Unable to execute the generated SQL query: {exc}"
         ) from exc
 
     # STEP 3: Generate natural-language answer
