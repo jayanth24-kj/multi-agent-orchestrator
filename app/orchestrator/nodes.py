@@ -1,14 +1,13 @@
-
+import os
 import json
 import asyncio
 import re
 import logging
-
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from langchain_core.messages import AIMessage
-
+from app.services.sales_analytics import get_sales_summary
 from app.llm.provider import generate_response
 from app.orchestrator.state import AgentState
 from app.services.sql_agent import run_sql_agent
@@ -25,7 +24,7 @@ logger = logging.getLogger(__name__)
 server_params = StdioServerParameters(
     command="python",
     args=["-m", "app.mcp_server.server"],
-    env=None
+    env=os.environ.copy()
 )
 
 
@@ -111,6 +110,22 @@ async def call_mcp_tool(
 
 
 # --------------------------------------------------
+# SALES ANALYTICS NODE
+# --------------------------------------------------
+
+async def sales_analytics_node(state: AgentState):
+    """
+    Fetch aggregated sales analytics and business insights.
+    """
+
+    analytics_data = await asyncio.to_thread(get_sales_summary)
+
+    return {
+        "tool_result": analytics_data
+    }
+
+
+# --------------------------------------------------
 # SUPERVISOR NODE
 # --------------------------------------------------
 
@@ -126,7 +141,6 @@ async def supervisor_node(state: AgentState):
 
     # --------------------------------------------------
     # HELPER: MATCH COMPLETE PHRASES
-    # Prevents "overall sales" from matching "all sales".
     # --------------------------------------------------
 
     def matches_phrase(phrases):
@@ -141,7 +155,6 @@ async def supervisor_node(state: AgentState):
 
     # --------------------------------------------------
     # 1. DESTRUCTIVE REQUEST GUARD
-    # Always applies, including follow-up messages.
     # --------------------------------------------------
 
     destructive_keywords = [
@@ -208,23 +221,48 @@ async def supervisor_node(state: AgentState):
             }
 
         # ----------------------------------------------
-        # B. GENERAL SALES ANALYSIS
+        # B. SALES ANALYTICS
+        # ----------------------------------------------
+
+        analytics_phrases = [
+            "sales summary",
+            "sales dashboard",
+            "business insights",
+            "sales performance",
+            "overall performance",
+            "overall sales",
+            "business performance",
+            "revenue summary",
+            "sales overview",
+            "monthly sales",
+            "monthly revenue",
+            "product performance",
+            "top performing product",
+            "top performing region",
+        ]
+
+        if matches_phrase(analytics_phrases):
+
+            print("SUPERVISOR: Rule-based routing")
+            print("SUPERVISOR ROUTED TO: sales_analytics")
+
+            return {
+                "next_agent": "sales_analytics"
+            }
+
+        # ----------------------------------------------
+        # C. GENERAL SALES ANALYSIS
         # ----------------------------------------------
 
         analysis_keywords = [
             "analyze",
             "analyse",
             "sales analysis",
-            "sales performance",
-            "business insights",
-            "overall performance",
-            "overall sales",
             "comprehensive analysis",
             "analyze sales",
             "analyse sales",
             "analyze overall",
             "analyse overall",
-            "business performance",
         ]
 
         if matches_phrase(analysis_keywords):
@@ -237,7 +275,7 @@ async def supervisor_node(state: AgentState):
             }
 
         # ----------------------------------------------
-        # C. REGION ANALYSIS
+        # D. REGION ANALYSIS
         # ----------------------------------------------
 
         region_phrases = [
@@ -262,7 +300,7 @@ async def supervisor_node(state: AgentState):
             }
 
         # ----------------------------------------------
-        # D. ALL SALES TRANSACTIONS
+        # E. ALL SALES TRANSACTIONS
         # ----------------------------------------------
 
         all_sales_phrases = [
@@ -288,7 +326,7 @@ async def supervisor_node(state: AgentState):
             }
 
         # ----------------------------------------------
-        # E. SPECIFIC SQL QUESTIONS
+        # F. SPECIFIC SQL QUESTIONS
         # ----------------------------------------------
 
         sql_keywords = [
@@ -340,7 +378,7 @@ async def supervisor_node(state: AgentState):
             }
 
         # ----------------------------------------------
-        # F. CHECK SALES DOMAIN CONTEXT
+        # G. CHECK SALES DOMAIN CONTEXT
         # ----------------------------------------------
 
         sales_domain_keywords = [
@@ -409,16 +447,19 @@ AVAILABLE AGENTS:
    rankings and database queries.
 
 4. sales_analysis
-   Performs general sales data analysis and evaluates
-   overall sales performance, total revenue, total units,
-   key findings and business performance.
+   Performs natural-language analysis of raw sales records.
 
-5. parallel_analysis
+5. sales_analytics
+   Retrieves aggregated sales KPIs, overall performance,
+   monthly trends, product performance, regional performance
+   and deterministic business insights.
+
+6. parallel_analysis
    Performs comprehensive multi-dimensional analysis involving
    product performance, regional performance and cross-dimensional
    business insights using multiple specialist agents.
 
-6. unsupported
+7. unsupported
    Handles requests unrelated to the sales analytics system
    and destructive database requests.
 
@@ -428,7 +469,9 @@ ROUTING RULES:
 - Resolve references such as "it", "its", "that product",
   "that region" and "what about the other one".
 - Use sql_agent for specific database questions.
-- Use sales_analysis for general sales performance analysis.
+- Use sales_analytics for sales summaries, KPIs, dashboards,
+  monthly trends and general business insights.
+- Use sales_analysis for natural-language analysis of raw sales records.
 - Use parallel_analysis for combined product and regional analysis,
   cross-dimensional insights or comprehensive multi-agent analysis.
 - Use sales_analyst only when the user requests all sales transactions.
@@ -465,6 +508,7 @@ Return only valid JSON:
         "region_analyst",
         "sql_agent",
         "sales_analysis",
+        "sales_analytics",
         "parallel_analysis",
         "unsupported",
     }
@@ -602,8 +646,6 @@ FORMAT:
             "key_findings": [],
             "calculations": {}
         }
-
-    # Format monetary values in text fields.
 
     if isinstance(analysis.get("answer"), str):
 
@@ -1205,6 +1247,37 @@ def response_node(state: AgentState):
             )
 
             generated_sql = result.get("generated_sql")
+
+        # ------------------------------------------
+        # SALES ANALYTICS
+        # ------------------------------------------
+
+        elif agent == "sales_analytics":
+
+            overall = result.get("overall", {})
+
+            total_revenue = overall.get(
+                "total_revenue", 0
+            ) or 0
+
+            total_transactions = overall.get(
+                "total_transactions", 0
+            ) or 0
+
+            total_units = overall.get(
+                "total_units_sold", 0
+            ) or 0
+
+            answer = (
+                f"Sales analytics completed. "
+                f"Total revenue: INR {total_revenue:,.2f} "
+                f"across {total_transactions} transactions, "
+                f"with {total_units} units sold."
+            )
+
+            data = result
+            total_records = total_transactions
+            generated_sql = None
 
         # ------------------------------------------
         # SALES ANALYSIS
