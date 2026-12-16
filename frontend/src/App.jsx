@@ -1088,6 +1088,144 @@ function StructuredResultTable({ rows }) {
   );
 }
 
+function MonthlyAnalyticsReport({
+  rows,
+  totalRevenue,
+  totalUnits,
+  totalTransactions,
+}) {
+  const numberFormat = new Intl.NumberFormat("en-IN", {
+    maximumFractionDigits: 0,
+  });
+
+  const monthLabel = (value) => {
+    const match = String(value ?? "").match(/^(\d{4})-(\d{2})$/);
+    if (!match) return String(value ?? "N/A");
+
+    const date = new Date(Number(match[1]), Number(match[2]) - 1, 1);
+    return date.toLocaleDateString("en-IN", {
+      month: "short",
+      year: "numeric",
+    });
+  };
+
+  const averageKey = [
+    "average_transaction_value",
+    "avg_transaction_value",
+    "average_order_value",
+  ].find((key) => rows.some((row) => row?.[key] !== undefined));
+
+  const metrics = [
+    {
+      label: "Total Revenue",
+      value: money(totalRevenue),
+      detail: "Across all reported months",
+      color: "text-violet-200",
+    },
+    {
+      label: "Units Sold",
+      value: numberFormat.format(totalUnits),
+      detail: "Total units sold",
+      color: "text-cyan-200",
+    },
+    {
+      label: "Transactions",
+      value: numberFormat.format(totalTransactions),
+      detail: "Completed sales records",
+      color: "text-emerald-200",
+    },
+    {
+      label: "Reporting Period",
+      value: `${rows.length} months`,
+      detail: "Monthly performance",
+      color: "text-amber-200",
+    },
+  ];
+
+  return (
+    <div className="mt-4 space-y-4">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        {metrics.map((metric) => (
+          <div
+            key={metric.label}
+            className="rounded-xl border border-violet-400/15 bg-gradient-to-br from-violet-500/[0.10] to-cyan-500/[0.04] p-4"
+          >
+            <p className="text-[10px] font-semibold uppercase tracking-[0.15em] text-slate-500">
+              {metric.label}
+            </p>
+            <p className={`mt-2 text-xl font-bold tracking-tight ${metric.color}`}>
+              {metric.value}
+            </p>
+            <p className="mt-1 text-[11px] text-slate-500">
+              {metric.detail}
+            </p>
+          </div>
+        ))}
+      </div>
+
+      <div className="overflow-hidden rounded-xl border border-white/[0.08]">
+        <div className="flex items-center justify-between border-b border-white/[0.07] bg-white/[0.025] px-4 py-3">
+          <span className="text-xs font-semibold text-slate-200">
+            Monthly Performance
+          </span>
+          <span className="text-[10px] text-slate-500">
+            {rows.length} reporting periods
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[520px] text-left text-xs">
+            <thead className="bg-white/[0.025] text-slate-500">
+              <tr>
+                <th className="px-4 py-3 font-medium">Month</th>
+                <th className="px-4 py-3 text-right font-medium">Revenue</th>
+                <th className="px-4 py-3 text-right font-medium">Units Sold</th>
+                <th className="px-4 py-3 text-right font-medium">Transactions</th>
+                <th className="px-4 py-3 text-right font-medium">
+                  Avg. Transaction Value
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, index) => {
+                const revenue = Number(row.revenue ?? 0);
+                const transactions = Number(row.total_transactions ?? 0);
+                const average = averageKey
+                  ? Number(row[averageKey] ?? 0)
+                  : transactions > 0
+                    ? revenue / transactions
+                    : 0;
+
+                return (
+                  <tr
+                    key={`${row.month}-${index}`}
+                    className="border-t border-white/[0.06] text-slate-300 transition hover:bg-white/[0.025]"
+                  >
+                    <td className="whitespace-nowrap px-4 py-3 font-medium text-white">
+                      {monthLabel(row.month)}
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 text-right font-semibold text-violet-200">
+                      {money(revenue)}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {numberFormat.format(Number(row.units_sold ?? 0))}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {numberFormat.format(transactions)}
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 text-right">
+                      {money(average)}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
 function AssistantResponse({ item }) {
   const [copied, setCopied] = useState(false);
 
@@ -1378,6 +1516,13 @@ const hasStructuredSections = responseSections.length > 0;
               </p>
             </div>
           </div>
+        ) : isMonthlyBreakdown ? (
+          <MonthlyAnalyticsReport
+            rows={rows}
+            totalRevenue={monthlyTotalRevenue}
+            totalUnits={monthlyTotalUnits}
+            totalTransactions={monthlyTotalTransactions}
+          />
         ) : primaryValue !== undefined && (
           <div className="mt-4 rounded-xl border border-violet-400/15 bg-gradient-to-br from-violet-500/[0.10] to-cyan-500/[0.04] p-4">
             <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
@@ -1412,7 +1557,7 @@ const hasStructuredSections = responseSections.length > 0;
             )}
           </div>
         )}
-        <StructuredResultTable rows={rows} />
+        <StructuredResultTable rows={isMonthlyBreakdown ? [] : rows} />
 
         {sql && (
           <details className="mt-4 overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1020]">
