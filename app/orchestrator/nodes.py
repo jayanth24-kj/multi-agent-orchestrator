@@ -110,45 +110,94 @@ def build_chat_history(messages, limit=6):
 # MCP TOOL CALL HELPER
 # --------------------------------------------------
 
-async def call_mcp_tool(
-    tool_name: str,
-    arguments: dict | None = None
-):
-
+async def call_mcp_tool(tool_name: str, arguments: dict | None = None):
     tool_start = time.perf_counter()
 
-    logger.info(
-        "MCP tool started | tool=%s",
-        tool_name
-    )
+    logger.info("MCP tool started | tool=%s", tool_name)
 
     try:
-
         async with stdio_client(server_params) as (read, write):
-
             async with ClientSession(read, write) as session:
 
-                await asyncio.wait_for(session.initialize(), timeout=MCP_INITIALIZATION_TIMEOUT_SECONDS)
+                await asyncio.wait_for(
+                    session.initialize(),
+                    timeout=MCP_INITIALIZATION_TIMEOUT_SECONDS
+                )
 
-                result = await asyncio.wait_for(session.call_tool(tool_name, arguments=arguments or {}), timeout=MCP_TOOL_TIMEOUT_SECONDS)
+                result = await asyncio.wait_for(
+                    session.call_tool(
+                        tool_name,
+                        arguments=arguments or {}
+                    ),
+                    timeout=MCP_TOOL_TIMEOUT_SECONDS
+                )
 
                 if result.isError:
                     raise RuntimeError(
                         f"MCP tool execution failed: {tool_name}"
                     )
 
+                structured_content = getattr(
+                    result,
+                    "structuredContent",
+                    None
+                )
+
+                content_items = result.content or []
+
+                logger.info(
+                    "MCP response received | tool=%s | result_type=%s | content_count=%s | structured_content_type=%s | structured_content_keys=%s",
+                    tool_name,
+                    type(result).__name__,
+                    len(content_items),
+                    type(structured_content).__name__,
+                    list(structured_content.keys())
+                    if isinstance(structured_content, dict)
+                    else "n/a"
+                )
+
                 parsed_results = []
 
-                for item in result.content:
+                for item in content_items:
+
+                    item_text = getattr(item, "text", None)
+
+                    logger.info(
+                        "MCP response content item | tool=%s | item_type=%s | text_type=%s | text_length=%s",
+                        tool_name,
+                        type(item).__name__,
+                        type(item_text).__name__,
+                        len(item_text)
+                        if isinstance(item_text, str)
+                        else "n/a"
+                    )
 
                     if hasattr(item, "text"):
 
                         try:
-                            parsed_results.append(
-                                json.loads(item.text)
+                            parsed_value = json.loads(item.text)
+
+                            logger.info(
+                                "MCP parsed response item | tool=%s | parsed_type=%s | list_length=%s | dict_keys=%s",
+                                tool_name,
+                                type(parsed_value).__name__,
+                                len(parsed_value)
+                                if isinstance(parsed_value, list)
+                                else "n/a",
+                                list(parsed_value.keys())
+                                if isinstance(parsed_value, dict)
+                                else "n/a"
                             )
 
+                            parsed_results.append(parsed_value)
+
                         except json.JSONDecodeError:
+                            logger.info(
+                                "MCP response is not JSON | tool=%s | text_length=%s",
+                                tool_name,
+                                len(item.text)
+                            )
+
                             parsed_results.append(item.text)
 
                 if not parsed_results:
@@ -160,6 +209,15 @@ async def call_mcp_tool(
                     tool_result = parsed_results[0]
                 else:
                     tool_result = parsed_results
+
+                logger.info(
+                    "MCP final parsed result | tool=%s | result_type=%s | list_length=%s",
+                    tool_name,
+                    type(tool_result).__name__,
+                    len(tool_result)
+                    if isinstance(tool_result, list)
+                    else "n/a"
+                )
 
                 duration = time.perf_counter() - tool_start
 
@@ -185,7 +243,6 @@ async def call_mcp_tool(
         raise RuntimeError(
             f"Unable to execute MCP tool '{tool_name}'."
         ) from None
-
 
 # --------------------------------------------------
 # SALES ANALYTICS NODE
