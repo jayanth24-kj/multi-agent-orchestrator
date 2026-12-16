@@ -1234,6 +1234,9 @@ async def region_analyst_node(state: AgentState):
         arguments=arguments
     )
 
+    if isinstance(regional_data, dict):
+        regional_data = [regional_data]
+
     logger.info(
         "Region analyst agent completed | requested_region=%s | records=%s",
         arguments.get("region", "all"),

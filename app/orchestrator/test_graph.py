@@ -467,13 +467,11 @@ async def test_region_analyst_passes_requested_region(monkeypatch):
     async def fake_call_mcp_tool(tool_name, arguments=None):
         captured["tool_name"] = tool_name
         captured["arguments"] = arguments
-        return [
-            {
-                "region": "South",
-                "total_units": 57,
-                "total_revenue": 1446000
-            }
-        ]
+        return {
+            "region": "South",
+            "total_units": 57,
+            "total_revenue": 1446000
+        }
 
     monkeypatch.setattr(
         orchestrator_nodes,
