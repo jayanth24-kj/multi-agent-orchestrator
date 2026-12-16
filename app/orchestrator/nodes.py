@@ -145,16 +145,6 @@ async def call_mcp_tool(tool_name: str, arguments: dict | None = None):
 
                 content_items = result.content or []
 
-                logger.info(
-                    "MCP response received | tool=%s | result_type=%s | content_count=%s | structured_content_type=%s | structured_content_keys=%s",
-                    tool_name,
-                    type(result).__name__,
-                    len(content_items),
-                    type(structured_content).__name__,
-                    list(structured_content.keys())
-                    if isinstance(structured_content, dict)
-                    else "n/a"
-                )
 
                 parsed_results = []
 
@@ -162,32 +152,12 @@ async def call_mcp_tool(tool_name: str, arguments: dict | None = None):
 
                     item_text = getattr(item, "text", None)
 
-                    logger.info(
-                        "MCP response content item | tool=%s | item_type=%s | text_type=%s | text_length=%s",
-                        tool_name,
-                        type(item).__name__,
-                        type(item_text).__name__,
-                        len(item_text)
-                        if isinstance(item_text, str)
-                        else "n/a"
-                    )
 
                     if hasattr(item, "text"):
 
                         try:
                             parsed_value = json.loads(item.text)
 
-                            logger.info(
-                                "MCP parsed response item | tool=%s | parsed_type=%s | list_length=%s | dict_keys=%s",
-                                tool_name,
-                                type(parsed_value).__name__,
-                                len(parsed_value)
-                                if isinstance(parsed_value, list)
-                                else "n/a",
-                                list(parsed_value.keys())
-                                if isinstance(parsed_value, dict)
-                                else "n/a"
-                            )
 
                             parsed_results.append(parsed_value)
 
@@ -210,14 +180,6 @@ async def call_mcp_tool(tool_name: str, arguments: dict | None = None):
                 else:
                     tool_result = parsed_results
 
-                logger.info(
-                    "MCP final parsed result | tool=%s | result_type=%s | list_length=%s",
-                    tool_name,
-                    type(tool_result).__name__,
-                    len(tool_result)
-                    if isinstance(tool_result, list)
-                    else "n/a"
-                )
 
                 duration = time.perf_counter() - tool_start
 

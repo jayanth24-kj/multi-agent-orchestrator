@@ -1,8 +1,4 @@
-﻿import logging
-
 from app.database.db import get_connection
-
-logger = logging.getLogger(__name__)
 
 
 def get_sales_data():
@@ -33,7 +29,6 @@ def get_sales_data():
 
 
 def get_sales_by_region(region: str | None = None):
-    logger.info("SQL received region argument | region=%r", region)
 
     connection = get_connection()
     cursor = connection.cursor()

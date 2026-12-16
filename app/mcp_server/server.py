@@ -1,5 +1,3 @@
-﻿import logging
-
 from mcp.server.fastmcp import FastMCP
 
 from app.tools.sql_tools import (
@@ -9,7 +7,6 @@ from app.tools.sql_tools import (
 )
 
 
-logger = logging.getLogger(__name__)
 
 mcp = FastMCP("Sales Analytics MCP Server")
 
@@ -23,10 +20,7 @@ def fetch_all_sales():
 @mcp.tool()
 def fetch_sales_by_region(region: str | None = None):
     """Get sales grouped by region, optionally filtered to one region."""
-    logger.info("MCP received region argument | region=%r", region)
-    result = get_sales_by_region(region=region)
-    logger.info("MCP region result | region=%r | records=%s", region, len(result))
-    return result
+    return get_sales_by_region(region=region)
 
 
 
