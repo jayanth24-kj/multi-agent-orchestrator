@@ -104,7 +104,12 @@ def execute_readonly_query(query: str):
                 return sqlite3.SQLITE_DENY
 
             if action == sqlite3.SQLITE_READ:
-                if arg1 != "sales":
+                # Persistent database reads are restricted to sales.
+                # database=None represents transient CTE result reads.
+                if database == "main":
+                    if arg1 != "sales":
+                        return sqlite3.SQLITE_DENY
+                elif database is not None:
                     return sqlite3.SQLITE_DENY
 
             if action == sqlite3.SQLITE_FUNCTION:

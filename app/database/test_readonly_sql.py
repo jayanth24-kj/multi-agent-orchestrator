@@ -48,3 +48,75 @@ def test_sales_records_remain_unchanged_after_blocked_delete():
     )
 
     assert result[0]["total_records"] == 10
+
+
+def test_with_cte_query_is_allowed():
+    query = """
+        WITH product_totals AS (
+            SELECT product, SUM(quantity) AS total_units
+            FROM sales
+            GROUP BY product
+        )
+        SELECT COUNT(*) AS product_count
+        FROM product_totals
+    """
+
+    result = execute_readonly_query(query)
+
+    assert result[0]["product_count"] == 3
+
+
+def test_query_cannot_read_other_tables():
+    with pytest.raises(ValueError):
+        execute_readonly_query(
+            "SELECT name FROM sqlite_master"
+        )
+
+
+def test_disallowed_sql_function_is_blocked():
+    with pytest.raises(ValueError):
+        execute_readonly_query(
+            "SELECT random() AS value FROM sales"
+        )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "CREATE TABLE unauthorized_table (id INTEGER)",
+        "PRAGMA table_info(sales)",
+        "UPDATE sales SET quantity = 0",
+        "DROP TABLE sales",
+    ],
+)
+def test_ddl_and_pragma_statements_are_blocked(query):
+    with pytest.raises(ValueError):
+        execute_readonly_query(query)
+
+
+def test_query_returning_more_than_1000_rows_is_rejected():
+    query = """
+        SELECT
+            a.id AS first_id,
+            b.id AS second_id,
+            c.id AS third_id,
+            d.id AS fourth_id
+        FROM sales AS a
+        CROSS JOIN sales AS b
+        CROSS JOIN sales AS c
+        CROSS JOIN sales AS d
+    """
+
+    with pytest.raises(
+        ValueError,
+        match="more than 1000 records"
+    ):
+        execute_readonly_query(query)
+
+
+def test_empty_query_is_rejected():
+    with pytest.raises(
+        ValueError,
+        match="cannot be empty"
+    ):
+        execute_readonly_query("   ")

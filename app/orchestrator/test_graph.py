@@ -23,6 +23,7 @@ def test_graph_has_expected_nodes():
         "sales_analysis",
         "sql_agent",
         "parallel_analysis",
+        "planned_analysis",
         "response",
         "unsupported"
     }
@@ -37,11 +38,35 @@ def test_graph_has_expected_nodes():
     [
         ("Show me all sales", "sales_analyst"),
         ("Show sales by region", "region_analyst"),
+        (
+            "Show me the sales for East region and which product is maximum sold?",
+            "sql_agent"
+        ),
+        (
+            "For South region, which product sold the most units?",
+            "sql_agent"
+        ),
         ("Show monthly revenue", "sales_analytics"),
         ("Analyze monthly sales performance", "sales_analytics"),
         ("Show total units sold per month", "sales_analytics"),
         ("Which product has the highest revenue?", "sql_agent"),
         ("Analyze the sales data", "sales_analysis"),
+        (
+            "Calculate revenue and summarize monthly performance",
+            "planned_analysis"
+        ),
+        (
+            "Calculate total revenue and provide business recommendations",
+            "planned_analysis"
+        ),
+        (
+            "Calculate total revenue for East region and summarize monthly performance",
+            "planned_analysis"
+        ),
+        (
+            "Calculate total revenue and provide business recommendations for East region",
+            "planned_analysis"
+        ),
         (
             "Analyze sales performance across products and regions",
             "parallel_analysis"
@@ -540,3 +565,337 @@ async def test_supervisor_routes_specific_region_requests(
     result = await supervisor_node(state)
 
     assert result["next_agent"] == "region_analyst"
+
+
+# --------------------------------------------------
+# BOUNDED PLANNER TESTS
+# --------------------------------------------------
+
+@pytest.mark.parametrize(
+    "task_count",
+    [2, 3]
+)
+def test_validate_planned_tasks_accepts_valid_plans(task_count):
+
+    tasks = [
+        {
+            "agent": "sql_agent",
+            "question": f"Calculate metric {index}",
+            "expected_result": f"Metric {index} value"
+        }
+        for index in range(task_count)
+    ]
+
+    result = orchestrator_nodes.validate_planned_tasks({
+        "tasks": tasks
+    })
+
+    assert len(result) == task_count
+    assert result[0]["agent"] == "sql_agent"
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        None,
+        {},
+        {"tasks": []},
+        {"tasks": [{}]},
+        {
+            "tasks": [
+                {
+                    "agent": "unsupported",
+                    "question": "Show sales",
+                    "expected_result": "Sales data"
+                },
+                {
+                    "agent": "sql_agent",
+                    "question": "Calculate revenue",
+                    "expected_result": "Revenue"
+                }
+            ]
+        },
+        {
+            "tasks": [
+                {
+                    "agent": "sql_agent",
+                    "question": "Calculate revenue",
+                    "expected_result": "Revenue"
+                },
+                {
+                    "agent": "sql_agent",
+                    "question": " calculate   revenue ",
+                    "expected_result": "Revenue"
+                }
+            ]
+        },
+        {
+            "tasks": [
+                {
+                    "agent": "sql_agent",
+                    "question": "x" * 1001,
+                    "expected_result": "Revenue"
+                },
+                {
+                    "agent": "sales_analyst",
+                    "question": "Show sales",
+                    "expected_result": "Sales"
+                }
+            ]
+        },
+        {
+            "tasks": [
+                {
+                    "agent": "sql_agent",
+                    "question": "Calculate revenue",
+                    "expected_result": "x" * 501
+                },
+                {
+                    "agent": "sales_analyst",
+                    "question": "Show sales",
+                    "expected_result": "Sales"
+                }
+            ]
+        }
+    ]
+)
+def test_validate_planned_tasks_rejects_invalid_plans(plan):
+
+    with pytest.raises((ValueError, TypeError)):
+        orchestrator_nodes.validate_planned_tasks(plan)
+
+
+@pytest.mark.asyncio
+async def test_planner_executes_tasks_sequentially_and_preserves_partial_failure(
+    monkeypatch
+):
+
+    execution_order = []
+
+    async def mock_generate_response(*args, **kwargs):
+
+        return json.dumps({
+            "tasks": [
+                {
+                    "agent": "sql_agent",
+                    "question": "Calculate total revenue",
+                    "expected_result": "Total revenue"
+                },
+                {
+                    "agent": "sales_analytics",
+                    "question": "Summarize monthly performance",
+                    "expected_result": "Monthly business insights"
+                }
+            ]
+        })
+
+    async def successful_specialist(state):
+
+        execution_order.append("sql_agent")
+
+        return {
+            "tool_result": {
+                "total_revenue": 4067000
+            }
+        }
+
+    async def failing_specialist(state):
+
+        execution_order.append("sales_analytics")
+
+        raise RuntimeError("Simulated specialist failure")
+
+    monkeypatch.setattr(
+        orchestrator_nodes,
+        "generate_response",
+        mock_generate_response
+    )
+
+    monkeypatch.setitem(
+        orchestrator_nodes.PLANNED_AGENT_NODES,
+        "sql_agent",
+        successful_specialist
+    )
+
+    monkeypatch.setitem(
+        orchestrator_nodes.PLANNED_AGENT_NODES,
+        "sales_analytics",
+        failing_specialist
+    )
+
+    message = "Calculate revenue and summarize monthly performance"
+
+    state = {
+        "messages": [HumanMessage(content=message)],
+        "user_message": message,
+        "next_agent": "planned_analysis",
+        "tool_result": None,
+        "final_response": {},
+        "planned_tasks": None,
+        "task_results": None
+    }
+
+    result = await orchestrator_nodes.planned_analysis_node(state)
+
+    assert execution_order == [
+        "sql_agent",
+        "sales_analytics"
+    ]
+
+    assert len(result["planned_tasks"]) == 2
+    assert len(result["task_results"]) == 2
+
+    assert result["task_results"][0]["status"] == "success"
+    assert result["task_results"][0]["result"]["total_revenue"] == 4067000
+
+    assert result["task_results"][1]["status"] == "failed"
+    assert result["task_results"][1]["error_type"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_planner_failure_does_not_execute_specialists(monkeypatch):
+
+    specialist_calls = []
+
+    async def failing_planner(*args, **kwargs):
+        raise ValueError("Simulated planner failure")
+
+    async def specialist(state):
+        specialist_calls.append(True)
+        return {"tool_result": []}
+
+    monkeypatch.setattr(
+        orchestrator_nodes,
+        "generate_response",
+        failing_planner
+    )
+
+    monkeypatch.setitem(
+        orchestrator_nodes.PLANNED_AGENT_NODES,
+        "sql_agent",
+        specialist
+    )
+
+    message = "Calculate revenue and summarize performance"
+
+    state = {
+        "messages": [HumanMessage(content=message)],
+        "user_message": message,
+        "next_agent": "planned_analysis",
+        "tool_result": None,
+        "final_response": {},
+        "planned_tasks": None,
+        "task_results": None
+    }
+
+    result = await orchestrator_nodes.planned_analysis_node(state)
+
+    assert result["planned_tasks"] == []
+    assert result["task_results"][0]["status"] == "failed"
+    assert result["task_results"][0]["agent"] == "planner"
+    assert specialist_calls == []
+
+
+@pytest.mark.parametrize(
+    "task_results, expected_success, expected_failed",
+    [
+        (
+            [
+                {
+                    "agent": "sql_agent",
+                    "question": "Calculate total revenue",
+                    "expected_result": "Total revenue",
+                    "status": "success",
+                    "result": {"total_revenue": 4067000}
+                },
+                {
+                    "agent": "sales_analytics",
+                    "question": "Summarize monthly performance",
+                    "expected_result": "Monthly report",
+                    "status": "success",
+                    "result": {"monthly_performance": []}
+                }
+            ],
+            2,
+            0
+        ),
+        (
+            [
+                {
+                    "agent": "sql_agent",
+                    "question": "Calculate total revenue",
+                    "expected_result": "Total revenue",
+                    "status": "success",
+                    "result": {"total_revenue": 4067000}
+                },
+                {
+                    "agent": "sales_analytics",
+                    "question": "Summarize monthly performance",
+                    "expected_result": "Monthly report",
+                    "status": "failed",
+                    "error_type": "RuntimeError"
+                }
+            ],
+            1,
+            1
+        ),
+        (
+            [
+                {
+                    "agent": "planner",
+                    "question": "Calculate revenue and summarize performance",
+                    "expected_result": "Create a valid analytical plan.",
+                    "status": "failed",
+                    "error_type": "ValueError"
+                }
+            ],
+            0,
+            1
+        )
+    ]
+)
+def test_planned_analysis_response_reports_task_outcomes(
+    task_results,
+    expected_success,
+    expected_failed
+):
+
+    state = {
+        "next_agent": "planned_analysis",
+        "tool_result": None,
+        "task_results": task_results
+    }
+
+    result = orchestrator_nodes.response_node(state)
+
+    response = result["final_response"]
+
+    assert response["metadata"]["agent"] == "planned_analysis"
+    assert response["metadata"]["successful_tasks"] == expected_success
+    assert response["metadata"]["failed_tasks"] == expected_failed
+    assert response["data"]["tasks"] == task_results
+    assert len(response["answer"]) > 0
+
+    for task in task_results:
+        if task.get("status") == "success":
+            assert "Findings:" in response["answer"]
+
+            formatted_result = json.dumps(
+                task["result"],
+                ensure_ascii=False,
+                indent=2,
+                default=str
+            )
+
+            for line in formatted_result.splitlines():
+                if line.strip():
+                    assert line.strip() in response["answer"]
+
+    if expected_success and expected_failed:
+        assert "Partially completed" in response["answer"]
+    elif expected_success:
+        assert "All planned tasks completed successfully" in response["answer"]
+    else:
+        assert "none of the" in response["answer"]
+
+    assert len(result["messages"]) == 1

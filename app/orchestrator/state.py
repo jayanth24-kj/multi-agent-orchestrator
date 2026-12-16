@@ -10,3 +10,5 @@ class AgentState(TypedDict):
     next_agent: str
     tool_result: Optional[Any]
     final_response: Any
+    planned_tasks: Optional[list[dict[str, Any]]]
+    task_results: Optional[list[dict[str, Any]]]

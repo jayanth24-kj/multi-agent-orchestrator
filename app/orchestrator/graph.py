@@ -22,6 +22,7 @@ from app.orchestrator.nodes import (
     sales_analytics_node,
     sql_agent_node,
     parallel_analysis_node,
+    planned_analysis_node,
     response_node,
     unsupported_node
 )
@@ -45,6 +46,7 @@ workflow.add_node("region_analyst", region_analyst_node)
 workflow.add_node("sales_analysis", sales_analysis_node)
 workflow.add_node("sales_analytics", sales_analytics_node)
 workflow.add_node("sql_agent", sql_agent_node)
+workflow.add_node("planned_analysis", planned_analysis_node)
 
 workflow.add_node(
     "parallel_analysis",
@@ -71,6 +73,7 @@ workflow.add_conditional_edges(
         "sales_analytics": "sales_analytics",
         "sql_agent": "sql_agent",
         "parallel_analysis": "parallel_analysis",
+        "planned_analysis": "planned_analysis",
         "unsupported": "unsupported"
     }
 )
@@ -81,6 +84,7 @@ workflow.add_edge("sales_analysis", "response")
 workflow.add_edge("sales_analytics", "response")
 workflow.add_edge("sql_agent", "response")
 workflow.add_edge("parallel_analysis", "response")
+workflow.add_edge("planned_analysis", "response")
 
 workflow.add_edge("response", END)
 workflow.add_edge("unsupported", END)
@@ -123,7 +127,9 @@ async def run_workflow(
                     "user_message": user_message,
                     "next_agent": "",
                     "tool_result": None,
-                    "final_response": {}
+                    "final_response": {},
+                    "planned_tasks": None,
+                    "task_results": None
                 },
                 config={
                     "configurable": {

@@ -744,6 +744,38 @@ async def supervisor_node(state: AgentState):
         )
 
     # --------------------------------------------------
+    # BOUNDED PLANNER: INDEPENDENT BUSINESS OBJECTIVES
+    # --------------------------------------------------
+
+    metric_calculation_patterns = [
+        r"\b(?:calculate|compute|determine|work out)\b.{0,60}\b(?:total\s+)?(?:revenue|sales|units|average selling price|average unit price)\b",
+        r"\b(?:total revenue|total sales|total units|average selling price|average unit price)\b"
+    ]
+
+    business_report_patterns = [
+        r"\b(?:summari[sz]e|prepare|generate|create|provide)\b.{0,60}\b(?:report|performance|trends?|insights?|recommendations|executive summary)\b",
+        r"\b(?:monthly|sales|business)\s+(?:performance|trend|insights?)\b",
+        r"\b(?:executive summary|business insights|recommendations)\b",
+        r"\b(?:analy[sz]e|review|assess|evaluate)\b.{0,60}\b(?:sales|business|performance|dataset)\b"
+    ]
+
+    has_metric_calculation = any(
+        re.search(pattern, query)
+        for pattern in metric_calculation_patterns
+    )
+
+    has_business_report_intent = any(
+        re.search(pattern, query)
+        for pattern in business_report_patterns
+    )
+
+    if has_metric_calculation and has_business_report_intent:
+
+        return route_to(
+            "planned_analysis",
+            "Independent calculation and business reporting objectives detected."
+        )
+
     # 7. REGION ANALYSIS
     # --------------------------------------------------
 
@@ -773,6 +805,29 @@ async def supervisor_node(state: AgentState):
             query
         )
     )
+
+    has_quantity_ranking_intent = bool(
+        re.search(
+            r"\b(?:most|maximum|highest|top)\b.{0,40}\b(?:sold|selling|units|quantity)\b"
+            r"|\b(?:sold|selling)\b.{0,40}\b(?:most|maximum|highest|top)\b"
+            r"|\bmost[- ]sold\b",
+            query
+        )
+    )
+
+    has_product_ranking_intent = bool(
+        re.search(r"\bproducts?\b", query)
+    )
+
+    if (
+        specific_region_requested
+        and has_quantity_ranking_intent
+        and has_product_ranking_intent
+    ):
+        return route_to(
+            "sql_agent",
+            "Regional sales and product quantity ranking requested."
+        )
 
     if matches_phrase(region_phrases) or specific_region_requested:
         return route_to(
@@ -1872,8 +1927,283 @@ Required JSON:
 
 
 # --------------------------------------------------
-# RESPONSE NODE â€” STANDARDIZED API RESPONSE
+# RESPONSE NODE Ã¢â‚¬â€ STANDARDIZED API RESPONSE
 # --------------------------------------------------
+
+
+# --------------------------------------------------
+# BOUNDED PLANNED ANALYSIS
+# --------------------------------------------------
+
+PLANNED_AGENT_NODES = {
+    "sales_analyst": sales_analyst_node,
+    "region_analyst": region_analyst_node,
+    "sales_analysis": sales_analysis_node,
+    "sales_analytics": sales_analytics_node,
+    "sql_agent": sql_agent_node,
+}
+
+
+def validate_planned_tasks(plan: dict) -> list[dict]:
+
+    if not isinstance(plan, dict):
+        raise ValueError("Planner output must be a JSON object.")
+
+    tasks = plan.get("tasks")
+
+    if not isinstance(tasks, list) or not 2 <= len(tasks) <= 3:
+        raise ValueError("A plan must contain between 2 and 3 tasks.")
+
+    validated_tasks = []
+    seen_tasks = set()
+
+    for task in tasks:
+
+        if not isinstance(task, dict):
+            raise ValueError("Every planned task must be an object.")
+
+        agent = task.get("agent")
+        question = task.get("question")
+        expected_result = task.get("expected_result")
+
+        if not isinstance(agent, str) or agent not in PLANNED_AGENT_NODES:
+            raise ValueError("Planner selected an unsupported agent.")
+
+        if (
+            not isinstance(question, str)
+            or not question.strip()
+            or len(question) > 1000
+        ):
+            raise ValueError("Task question must contain 1-1000 characters.")
+
+        if (
+            not isinstance(expected_result, str)
+            or not expected_result.strip()
+            or len(expected_result) > 500
+        ):
+            raise ValueError("Expected result must contain 1-500 characters.")
+
+        normalized_question = " ".join(question.lower().split())
+
+        task_identity = (agent, normalized_question)
+
+        if task_identity in seen_tasks:
+            raise ValueError("Duplicate planned tasks are not allowed.")
+
+        seen_tasks.add(task_identity)
+
+        validated_tasks.append({
+            "agent": agent,
+            "question": question.strip(),
+            "expected_result": expected_result.strip()
+        })
+
+    return validated_tasks
+
+
+async def planned_analysis_node(state: AgentState):
+
+    user_message = state["user_message"].strip()
+
+    logger.info(
+        "Planned analysis started | message_length=%s",
+        len(user_message)
+    )
+
+    previous_messages = state.get("messages", [])[:-1]
+
+    chat_history = build_chat_history(
+        previous_messages,
+        limit=4
+    )
+
+    planner_prompt = f"""
+You are a bounded task planner for a business sales analytics system.
+
+Your job is to decompose a genuinely compound business request into
+independent analytical tasks.
+
+USER REQUEST:
+{user_message}
+
+CONVERSATION HISTORY:
+{chat_history}
+
+AVAILABLE SPECIALISTS:
+
+1. sales_analyst
+   Retrieves all sales transactions.
+
+2. region_analyst
+   Retrieves sales grouped by region.
+
+3. sales_analysis
+   Performs natural-language analysis of sales records.
+
+4. sales_analytics
+   Produces aggregated sales KPIs, monthly trends and business reports.
+
+5. sql_agent
+   Answers specific database questions, calculations, comparisons,
+   rankings and filtered queries.
+
+RULES:
+
+- Return between 2 and 3 independent tasks.
+- Use only the five exact agent names listed above.
+- Each task must have a focused, independently answerable question.
+- Each task must specify its expected_result.
+- Use sql_agent for precise numerical calculations and rankings.
+- Use sales_analytics for broader business reporting.
+- Do not create tasks that repeat the same analytical objective.
+- Do not invent data, columns, metrics or business facts.
+- Do not select an agent for a capability it does not have.
+- Do not return explanations outside the JSON object.
+
+REQUIRED JSON FORMAT:
+
+{{
+  "tasks": [
+    {{
+      "agent": "sql_agent",
+      "question": "Specific analytical question",
+      "expected_result": "Expected information"
+    }},
+    {{
+      "agent": "sales_analytics",
+      "question": "Business reporting question",
+      "expected_result": "Expected information"
+    }}
+  ]
+}}
+"""
+
+    try:
+
+        planner_response = await generate_response(
+            planner_prompt,
+            system_instruction=(
+                "You are a strict task planner. "
+                "Return valid JSON only and follow the task constraints."
+            ),
+            json_mode=True,
+            agent_name="planner"
+        )
+
+        parsed_plan = parse_json_response(planner_response)
+
+        planned_tasks = validate_planned_tasks(parsed_plan)
+
+    except asyncio.CancelledError:
+        raise
+
+    except Exception as exc:
+
+        logger.error(
+            "Planning failed | error_type=%s",
+            type(exc).__name__
+        )
+
+        return {
+            "planned_tasks": [],
+            "task_results": [
+                {
+                    "agent": "planner",
+                    "question": user_message,
+                    "expected_result": "Create a valid analytical plan.",
+                    "status": "failed",
+                    "error_type": type(exc).__name__
+                }
+            ]
+        }
+
+    logger.info(
+        "Planning completed | task_count=%s",
+        len(planned_tasks)
+    )
+
+    task_results = []
+
+    for index, task in enumerate(planned_tasks, start=1):
+
+        agent = task["agent"]
+        specialist_node = PLANNED_AGENT_NODES[agent]
+
+        logger.info(
+            "Planned task started | task=%s | agent=%s",
+            index,
+            agent
+        )
+
+        task_state = dict(state)
+
+        task_state["user_message"] = task["question"]
+        task_state["tool_result"] = None
+        task_state["final_response"] = {}
+
+        try:
+
+            specialist_output = await specialist_node(task_state)
+
+            if (
+                not isinstance(specialist_output, dict)
+                or "tool_result" not in specialist_output
+                or specialist_output["tool_result"] is None
+            ):
+                raise TypeError(
+                    "Specialist returned an invalid result structure."
+                )
+
+            task_results.append({
+                "agent": agent,
+                "question": task["question"],
+                "expected_result": task["expected_result"],
+                "status": "success",
+                "result": specialist_output.get("tool_result")
+            })
+
+            logger.info(
+                "Planned task completed | task=%s | agent=%s",
+                index,
+                agent
+            )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+
+            logger.error(
+                "Planned task failed | task=%s | agent=%s | error_type=%s",
+                index,
+                agent,
+                type(exc).__name__
+            )
+
+            task_results.append({
+                "agent": agent,
+                "question": task["question"],
+                "expected_result": task["expected_result"],
+                "status": "failed",
+                "error_type": type(exc).__name__
+            })
+
+    successful_tasks = sum(
+        result["status"] == "success"
+        for result in task_results
+    )
+
+    logger.info(
+        "Planned analysis execution completed | total=%s | successful=%s | failed=%s",
+        len(task_results),
+        successful_tasks,
+        len(task_results) - successful_tasks
+    )
+
+    return {
+        "planned_tasks": planned_tasks,
+        "task_results": task_results
+    }
 
 def response_node(state: AgentState):
 
@@ -1885,7 +2215,96 @@ def response_node(state: AgentState):
         agent
     )
 
-    if not result:
+    if agent == "planned_analysis":
+
+        task_results = state.get("task_results") or []
+
+        successful_tasks = sum(
+            task.get("status") == "success"
+            for task in task_results
+        )
+
+        failed_tasks = len(task_results) - successful_tasks
+
+        if successful_tasks == len(task_results) and task_results:
+            status_summary = "All planned tasks completed successfully."
+        elif successful_tasks:
+            status_summary = (
+                f"Partially completed: {successful_tasks} of "
+                f"{len(task_results)} planned tasks succeeded."
+            )
+        else:
+            status_summary = (
+                f"Planned analysis failed: none of the "
+                f"{len(task_results)} tasks completed successfully."
+            )
+
+        answer_parts = [
+            status_summary,
+            "",
+            f"Successful tasks: {successful_tasks}",
+            f"Failed tasks: {failed_tasks}",
+            "",
+            "Task Results:"
+        ]
+
+        for index, task in enumerate(task_results, start=1):
+
+            task_agent = task.get("agent", "unknown")
+            task_question = task.get("question", "No question provided.")
+            task_status = task.get("status", "unknown")
+
+            answer_parts.append(
+                f"{index}. {task_agent} [{task_status.upper()}]"
+            )
+            answer_parts.append(f"   Question: {task_question}")
+
+            if task_status == "success":
+                task_result = task.get("result")
+
+                answer_parts.append("   Findings:")
+
+                if task_result is None:
+                    answer_parts.append("   No result was returned.")
+                else:
+                    formatted_result = json.dumps(
+                        task_result,
+                        ensure_ascii=False,
+                        indent=2,
+                        default=str
+                    )
+
+                    if len(formatted_result) > 12000:
+                        formatted_result = (
+                            formatted_result[:12000]
+                            + "\n... Result truncated. Full result is available in data.tasks."
+                        )
+
+                    answer_parts.extend(
+                        "   " + line
+                        for line in formatted_result.splitlines()
+                    )
+
+            elif task_status == "failed":
+                answer_parts.append(
+                    f"   Error type: {task.get('error_type', 'Unknown')}"
+                )
+
+        response = {
+            "answer": "\n".join(answer_parts),
+            "data": {
+                "tasks": task_results
+            },
+            "metadata": {
+                "agent": agent,
+                "total_records": 0,
+                "generated_sql": None,
+                "successful_tasks": successful_tasks,
+                "failed_tasks": failed_tasks
+            }
+        }
+
+    elif not result:
 
         response = {
             "answer": "No sales data available.",
@@ -2060,7 +2479,7 @@ def response_node(state: AgentState):
                         )
 
                         answer_parts.append(
-                            f"{previous_label} → {latest_label} | "
+                            f"{previous_label} â†’ {latest_label} | "
                             f"{format_growth(latest_revenue, previous_revenue)} | "
                             f"{format_growth(latest_units, previous_units)} | "
                             f"{format_growth(latest_atv, previous_atv)}"
