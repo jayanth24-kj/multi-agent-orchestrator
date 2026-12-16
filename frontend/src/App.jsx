@@ -439,7 +439,26 @@ function Sidebar({ page, onNavigate, open, onClose }) {
       >
         <div className="flex h-[78px] items-center gap-3 border-b border-white/[0.07] px-6">
           <div className="grid h-11 w-11 place-items-center rounded-2xl bg-gradient-to-br from-violet-500 to-indigo-600 shadow-lg shadow-violet-900/30">
-            <Command size={23} className="text-white" />
+            <svg
+              viewBox="0 0 48 48"
+              className="h-7 w-7"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+              aria-hidden="true"
+            >
+              <path
+                d="M24 24L11 12M24 24L37 12M24 24L11 36M24 24L37 36"
+                stroke="white"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                opacity="0.8"
+              />
+              <rect x="17" y="17" width="14" height="14" rx="4" fill="white" />
+              <circle cx="11" cy="11" r="5" fill="#67E8F9" stroke="white" strokeWidth="1.5" />
+              <circle cx="37" cy="11" r="5" fill="#C4B5FD" stroke="white" strokeWidth="1.5" />
+              <circle cx="11" cy="37" r="5" fill="#C4B5FD" stroke="white" strokeWidth="1.5" />
+              <circle cx="37" cy="37" r="5" fill="#67E8F9" stroke="white" strokeWidth="1.5" />
+            </svg>
           </div>
 
           <div>
