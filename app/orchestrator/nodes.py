@@ -815,6 +815,16 @@ async def supervisor_node(state: AgentState):
         )
 
     # --------------------------------------------------
+    # MONTHLY-ONLY ANALYTICS REQUESTS
+    # --------------------------------------------------
+
+    if has_monthly_intent and not has_other_analytics_dimension:
+        return route_to(
+            "sales_analytics",
+            "Monthly-only sales performance requested."
+        )
+
+    # --------------------------------------------------
     # 5. PARALLEL / GENERAL ANALYSIS
     # --------------------------------------------------
 
@@ -845,15 +855,6 @@ async def supervisor_node(state: AgentState):
     # 6. EXPLICIT SALES ANALYTICS REQUESTS
     # --------------------------------------------------
 
-    # --------------------------------------------------
-    # MONTHLY-ONLY ANALYTICS REQUESTS
-    # --------------------------------------------------
-
-    if has_monthly_intent and not has_other_analytics_dimension:
-        return route_to(
-            "sales_analytics",
-            "Monthly-only sales performance requested."
-        )
     analytics_phrases = [
         "sales summary",
         "sales dashboard",

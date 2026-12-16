@@ -38,6 +38,7 @@ def test_graph_has_expected_nodes():
         ("Show me all sales", "sales_analyst"),
         ("Show sales by region", "region_analyst"),
         ("Show monthly revenue", "sales_analytics"),
+        ("Analyze monthly sales performance", "sales_analytics"),
         ("Show total units sold per month", "sales_analytics"),
         ("Which product has the highest revenue?", "sql_agent"),
         ("Analyze the sales data", "sales_analysis"),
