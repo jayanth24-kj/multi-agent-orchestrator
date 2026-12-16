@@ -31,6 +31,9 @@ server_params = StdioServerParameters(
     env=os.environ.copy()
 )
 
+MCP_INITIALIZATION_TIMEOUT_SECONDS = 15
+MCP_TOOL_TIMEOUT_SECONDS = 30
+
 
 # --------------------------------------------------
 # JSON HELPER
@@ -125,12 +128,9 @@ async def call_mcp_tool(
 
             async with ClientSession(read, write) as session:
 
-                await session.initialize()
+                await asyncio.wait_for(session.initialize(), timeout=MCP_INITIALIZATION_TIMEOUT_SECONDS)
 
-                result = await session.call_tool(
-                    tool_name,
-                    arguments=arguments or {}
-                )
+                result = await asyncio.wait_for(session.call_tool(tool_name, arguments=arguments or {}), timeout=MCP_TOOL_TIMEOUT_SECONDS)
 
                 if result.isError:
                     raise RuntimeError(
@@ -175,15 +175,16 @@ async def call_mcp_tool(
 
         duration = time.perf_counter() - tool_start
 
-        logger.exception(
-            "MCP tool failed | tool=%s | duration=%.3fs",
+        logger.error(
+            "MCP tool failed | tool=%s | duration=%.3fs | error_type=%s",
             tool_name,
-            duration
+            duration,
+            type(exc).__name__
         )
 
         raise RuntimeError(
             f"Unable to execute MCP tool '{tool_name}'."
-        ) from exc
+        ) from None
 
 
 # --------------------------------------------------
@@ -196,24 +197,81 @@ async def sales_analytics_node(state: AgentState):
 
     logger.info("Sales analytics agent started")
 
+    user_message = str(
+        state.get("user_message", "")
+    ).lower()
+
+    monthly_patterns = [
+        r"\bmonthly\b",
+        r"\bmonth[- ]by[- ]month\b",
+        r"\beach month\b",
+        r"\bper month\b",
+    ]
+
+    has_monthly_intent = any(
+        re.search(pattern, user_message)
+        for pattern in monthly_patterns
+    )
+
+    has_other_analytics_dimension = bool(
+        re.search(
+            r"\b(overall|executive|complete|full|dashboard|product|regional|region|combined|comprehensive)\b",
+            user_message
+        )
+    )
+
+    monthly_only = (
+        has_monthly_intent
+        and not has_other_analytics_dimension
+    )
+
+
     analytics_data = await asyncio.to_thread(
         get_sales_summary
     )
 
-    prompt = f"""
-Analyze the following sales analytics data.
+    if monthly_only:
+        task_instructions = """
+1. Write an executive summary of monthly sales performance.
+2. Explain monthly revenue and units sold for each month.
+3. Identify the highest and lowest revenue months.
+4. Compare consecutive months using actual values.
+5. Mention limitations if the number of months is small.
 
-SALES ANALYTICS DATA:
-{json.dumps(analytics_data, indent=2, default=str)}
-
-Your tasks:
-
+Do not include product performance analysis.
+Do not include regional performance analysis.
+Do not generate general product or regional recommendations.
+Use only monthly_performance for your analysis.
+"""
+    else:
+        task_instructions = """
 1. Write an executive summary of overall sales performance.
 2. Identify important product performance findings.
 3. Identify important regional performance findings.
 4. Explain monthly revenue trends.
 5. Identify potential business risks or areas needing attention.
 6. Provide practical business recommendations.
+"""
+
+    prompt_data = (
+        {
+            "monthly_performance": analytics_data.get(
+                "monthly_performance", []
+            )
+        }
+        if monthly_only
+        else analytics_data
+    )
+
+    prompt = f"""
+Analyze the following sales analytics data.
+
+SALES ANALYTICS DATA:
+{json.dumps(prompt_data, indent=2, default=str)}
+
+Your tasks:
+
+{task_instructions}
 
 STRICT RULES:
 - Use only the supplied analytics data.
@@ -224,7 +282,12 @@ STRICT RULES:
 - All monetary values must be expressed in INR.
 - Never use $, USD, or any other currency symbol.
 - Preserve the exact numerical values from the supplied data.
-- Use ₹ or INR when describing revenue.
+- Never add, remove, duplicate, or change digits in a numerical value.
+- The canonical total unit count is analytics_data["overall"]["total_units_sold"].
+- Never confuse total units sold with revenue or transaction counts.
+- For monthly-only analysis, use monthly_performance exclusively.
+- Do not introduce product or regional findings in monthly-only analysis.
+- Use â‚¹ or INR when describing revenue.
 
 Return a JSON object with this structure:
 
@@ -258,10 +321,11 @@ Return valid JSON.
 
         business_analysis = parse_json_response(response)
 
-    except Exception:
+    except Exception as exc:
 
-        logger.exception(
-            "Sales analytics LLM analysis failed"
+        logger.error(
+            "Sales analytics LLM analysis failed | error_type=%s",
+            type(exc).__name__
         )
 
         business_analysis = {
@@ -275,6 +339,232 @@ Return valid JSON.
             "recommendations": []
         }
 
+    # --------------------------------------------------
+    # DETERMINISTIC EXECUTIVE SUMMARY
+    # --------------------------------------------------
+
+    overall = analytics_data.get("overall", {})
+
+    total_revenue = float(
+        overall.get("total_revenue", 0) or 0
+    )
+
+    total_units = int(
+        overall.get("total_units_sold", 0) or 0
+    )
+
+    total_transactions = int(
+        overall.get("total_transactions", 0) or 0
+    )
+
+    if monthly_only:
+
+        monthly_rows = analytics_data.get(
+            "monthly_performance", []
+        )
+
+        monthly_revenue = sum(
+            float(row.get("revenue", 0) or 0)
+            for row in monthly_rows
+        )
+
+        monthly_units = sum(
+            int(row.get("units_sold", 0) or 0)
+            for row in monthly_rows
+        )
+
+        monthly_transactions = sum(
+            int(row.get("total_transactions", 0) or 0)
+            for row in monthly_rows
+        )
+
+        # Calculate monthly average transaction value from SQL metrics.
+        for row in monthly_rows:
+            row_revenue = float(row.get("revenue", 0) or 0)
+            row_transactions = int(
+                row.get("total_transactions", 0) or 0
+            )
+
+            row["average_transaction_value"] = (
+                round(row_revenue / row_transactions, 2)
+                if row_transactions > 0
+                else 0.0
+            )
+
+        business_analysis["executive_summary"] = (
+            f"Monthly sales analysis covers "
+            f"{len(monthly_rows)} months, with "
+            f"{monthly_units:,} units sold across "
+            f"{monthly_transactions} transactions, "
+            f"generating INR {monthly_revenue:,.2f}."
+        )
+
+        # Generate monthly findings directly from SQL results.
+        # This prevents contradictory or inaccurate LLM-generated metrics.
+        if monthly_rows:
+
+            highest_revenue_month = max(
+                monthly_rows,
+                key=lambda row: float(row.get("revenue", 0) or 0)
+            )
+
+            lowest_revenue_month = min(
+                monthly_rows,
+                key=lambda row: float(row.get("revenue", 0) or 0)
+            )
+
+            highest_units_month = max(
+                monthly_rows,
+                key=lambda row: int(row.get("units_sold", 0) or 0)
+            )
+
+            lowest_units_month = min(
+                monthly_rows,
+                key=lambda row: int(row.get("units_sold", 0) or 0)
+            )
+
+            monthly_findings = [
+                (
+                    f"{highest_revenue_month.get('month')}: "
+                    f"highest monthly revenue of INR "
+                    f"{float(highest_revenue_month.get('revenue', 0) or 0):,.2f}."
+                ),
+                (
+                    f"{lowest_revenue_month.get('month')}: "
+                    f"lowest monthly revenue of INR "
+                    f"{float(lowest_revenue_month.get('revenue', 0) or 0):,.2f}."
+                ),
+                (
+                    f"{highest_units_month.get('month')}: "
+                    f"highest monthly unit sales of "
+                    f"{int(highest_units_month.get('units_sold', 0) or 0):,} units."
+                ),
+                (
+                    f"{lowest_units_month.get('month')}: "
+                    f"lowest monthly unit sales of "
+                    f"{int(lowest_units_month.get('units_sold', 0) or 0):,} units."
+                )
+            ]
+
+            # Compare every consecutive month in chronological order.
+            for previous_month, latest_month in zip(
+                monthly_rows,
+                monthly_rows[1:]
+            ):
+
+                previous_revenue = float(
+                    previous_month.get("revenue", 0) or 0
+                )
+                latest_revenue = float(
+                    latest_month.get("revenue", 0) or 0
+                )
+
+                previous_units = int(
+                    previous_month.get("units_sold", 0) or 0
+                )
+                latest_units = int(
+                    latest_month.get("units_sold", 0) or 0
+                )
+
+                previous_atv = float(
+                    previous_month.get("average_transaction_value", 0) or 0
+                )
+                latest_atv = float(
+                    latest_month.get("average_transaction_value", 0) or 0
+                )
+
+                revenue_change = latest_revenue - previous_revenue
+                units_change = latest_units - previous_units
+                atv_change = latest_atv - previous_atv
+
+                revenue_growth = (
+                    (revenue_change / previous_revenue) * 100
+                    if previous_revenue != 0
+                    else None
+                )
+
+                units_growth = (
+                    (units_change / previous_units) * 100
+                    if previous_units != 0
+                    else None
+                )
+
+                atv_growth = (
+                    (atv_change / previous_atv) * 100
+                    if previous_atv != 0
+                    else None
+                )
+
+                previous_label = previous_month.get("month")
+                latest_label = latest_month.get("month")
+
+                revenue_comparison = (
+                    f"INR {revenue_change:+,.2f} "
+                    f"({revenue_growth:+.2f}%)"
+                    if revenue_growth is not None
+                    else f"INR {revenue_change:+,.2f} (percentage unavailable)"
+                )
+
+                units_comparison = (
+                    f"{units_change:+,} units "
+                    f"({units_growth:+.2f}%)"
+                    if units_growth is not None
+                    else f"{units_change:+,} units (percentage unavailable)"
+                )
+
+                atv_comparison = (
+                    f"INR {atv_change:+,.2f} "
+                    f"({atv_growth:+.2f}%)"
+                    if atv_growth is not None
+                    else f"INR {atv_change:+,.2f} (percentage unavailable)"
+                )
+
+                monthly_findings.extend([
+                    (
+                        f"Revenue change from {previous_label} to "
+                        f"{latest_label}: {revenue_comparison}."
+                    ),
+                    (
+                        f"Unit sales change from {previous_label} to "
+                        f"{latest_label}: {units_comparison}."
+                    ),
+                    (
+                        f"Average transaction value change from "
+                        f"{previous_label} to {latest_label}: "
+                        f"{atv_comparison}."
+                    )
+                ])
+
+            business_analysis["key_findings"] = monthly_findings
+
+        else:
+            business_analysis["key_findings"] = []
+
+        business_analysis["risks"] = []
+        business_analysis["recommendations"] = []
+
+    else:
+
+        average_transaction = (
+            total_revenue / total_transactions
+            if total_transactions else 0
+        )
+
+        average_units = (
+            total_units / total_transactions
+            if total_transactions else 0
+        )
+
+        business_analysis["executive_summary"] = (
+            f"Overall sales performance across "
+            f"{total_transactions} transactions resulted in "
+            f"{total_units:,} units sold and revenue of "
+            f"INR {total_revenue:,.2f}. "
+            f"The average transaction value is "
+            f"INR {average_transaction:,.2f}, with an average "
+            f"of {average_units:.2f} units per transaction."
+        )
+
     logger.info(
         "Sales analytics agent completed | duration=%.3fs",
         time.perf_counter() - node_start
@@ -283,7 +573,8 @@ Return valid JSON.
     return {
         "tool_result": {
             "analytics_data": analytics_data,
-            "business_analysis": business_analysis
+            "business_analysis": business_analysis,
+            "report_type": "monthly" if monthly_only else "overall"
         }
     }
 
@@ -298,6 +589,7 @@ async def supervisor_node(state: AgentState):
 
     user_message = state["user_message"].strip()
     query = user_message.lower()
+    logger.info("Supervisor received query")
 
     messages = state.get("messages", [])
     previous_messages = messages[:-1]
@@ -433,33 +725,78 @@ async def supervisor_node(state: AgentState):
         )
 
     # --------------------------------------------------
+    # 7. REGION ANALYSIS
+    # --------------------------------------------------
+
+    region_phrases = [
+        "sales by region",
+        "sale by region",
+        "by region",
+        "per region",
+        "region-wise sales",
+        "regional sales",
+        "grouped by region",
+        "sales grouped by region",
+        "revenue by region",
+        "regional breakdown",
+        "region breakdown"
+    ]
+
+    logger.info(
+        "Region routing debug | matched=%s",
+        matches_phrase(region_phrases)
+    )
+
+    if matches_phrase(region_phrases):
+        return route_to(
+            "region_analyst",
+            "Regional sales breakdown requested."
+        )
+    # --------------------------------------------------
     # 4. SPECIFIC DATABASE QUESTIONS
     # --------------------------------------------------
 
+    monthly_patterns = [
+        r"\bmonthly\b",
+        r"\bmonth[- ]by[- ]month\b",
+        r"\beach month\b",
+        r"\bper month\b",
+    ]
+
+    has_monthly_intent = any(
+        re.search(pattern, query)
+        for pattern in monthly_patterns
+    )
+
+    has_other_analytics_dimension = bool(
+        re.search(
+            r"\b(overall|executive|complete|full|dashboard|product|regional|region|combined|comprehensive)\b",
+            query
+        )
+    )
     specific_sql_patterns = [
 
+        # Specific product rankings
         r"\bwhich product\b.*\b(highest|lowest)\b.*\brevenue\b",
         r"\bwhich product\b.*\b(top|most|least)\b.*\brevenue\b",
         r"\b(highest|lowest)\s+revenue\s+product\b",
         r"\bproduct\b.*\b(highest|lowest)\s+revenue\b",
 
+        # Specific regional rankings
         r"\bwhich region\b.*\b(highest|lowest)\b.*\brevenue\b",
         r"\bwhich region\b.*\b(top|most|least)\b.*\brevenue\b",
         r"\b(highest|lowest)\s+revenue\s+region\b",
 
+        # Specific pricing questions
         r"\baverage selling price\b",
         r"\bavg selling price\b",
         r"\baverage unit price\b",
         r"\baverage price\b",
 
+        # Specific calculations
         r"\bhow many\b.*\b(units|products|items)\b",
         r"\bhow many\b.*\bsold\b",
-        r"\bunits sold\b",
-
-        r"\btotal revenue\b",
-        r"\btotal sales\b",
-        r"\bhighest revenue\b",
-        r"\blowest revenue\b",
+        r"\btotal units\b",
         r"\bmaximum revenue\b",
         r"\bminimum revenue\b",
     ]
@@ -469,8 +806,9 @@ async def supervisor_node(state: AgentState):
         for pattern in specific_sql_patterns
     )
 
-    if is_specific_sql_question:
+    logger.info("Routing decision | specific_sql=%s", is_specific_sql_question)
 
+    if is_specific_sql_question and not (has_monthly_intent and not has_other_analytics_dimension):
         return route_to(
             "sql_agent",
             "Specific database ranking, pricing or calculation requested."
@@ -507,6 +845,15 @@ async def supervisor_node(state: AgentState):
     # 6. EXPLICIT SALES ANALYTICS REQUESTS
     # --------------------------------------------------
 
+    # --------------------------------------------------
+    # MONTHLY-ONLY ANALYTICS REQUESTS
+    # --------------------------------------------------
+
+    if has_monthly_intent and not has_other_analytics_dimension:
+        return route_to(
+            "sales_analytics",
+            "Monthly-only sales performance requested."
+        )
     analytics_phrases = [
         "sales summary",
         "sales dashboard",
@@ -518,9 +865,6 @@ async def supervisor_node(state: AgentState):
         "business performance",
         "revenue summary",
         "sales overview",
-        "monthly sales",
-        "monthly revenue",
-        "monthly trends",
         "product performance report",
         "regional performance report",
         "complete sales report",
@@ -535,28 +879,7 @@ async def supervisor_node(state: AgentState):
             "Overall sales analytics report requested."
         )
 
-    # --------------------------------------------------
-    # 7. REGION ANALYSIS
-    # --------------------------------------------------
 
-    region_phrases = [
-        "sales by region",
-        "sale by region",
-        "by region",
-        "per region",
-        "region-wise sales",
-        "regional sales",
-        "grouped by region",
-        "sales grouped by region",
-        "revenue by region",
-    ]
-
-    if matches_phrase(region_phrases):
-
-        return route_to(
-            "region_analyst",
-            "Regional sales breakdown requested."
-        )
 
     # --------------------------------------------------
     # 8. ALL SALES TRANSACTIONS
@@ -779,8 +1102,8 @@ Return only valid JSON:
     if next_agent not in allowed_agents:
 
         logger.error(
-            "Invalid supervisor route returned by LLM: %s",
-            next_agent
+            "Invalid supervisor route returned by LLM | route_type=%s",
+            type(next_agent).__name__
         )
 
         if has_sales_context or has_history:
@@ -962,6 +1285,58 @@ FORMAT:
 
 
 # --------------------------------------------------
+def _handle_parallel_source_results(source_results):
+
+    source_names = (
+        "all_sales",
+        "regional_sales",
+        "product_sales",
+        "overall_totals"
+    )
+
+    results = list(source_results)
+
+    if len(results) != 4:
+        raise RuntimeError("Unexpected number of parallel source results.")
+
+    for index, source_name in enumerate(source_names):
+
+        result = results[index]
+
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+
+        if isinstance(result, BaseException) and not isinstance(result, Exception):
+            raise result
+
+        if isinstance(result, Exception):
+
+            logger.error(
+                "Parallel source unavailable | source=%s error_type=%s",
+                source_name,
+                type(result).__name__
+            )
+
+            if source_name == "overall_totals":
+                raise RuntimeError(
+                    "Required overall sales totals source is unavailable."
+                ) from None
+
+            results[index] = []
+
+    totals = results[3]
+
+    if isinstance(totals, list):
+        totals = totals[0] if totals else None
+
+    if not isinstance(totals, dict):
+        raise RuntimeError(
+            "Required overall sales totals source returned invalid data."
+        )
+
+    return results[0], results[1], results[2], totals
+
+
 # PARALLEL MULTI-AGENT COLLABORATION
 # --------------------------------------------------
 
@@ -975,7 +1350,7 @@ async def parallel_analysis_node(state: AgentState):
         "Collecting source data | agents=mcp_sales,mcp_region,sql_product,sql_totals"
     )
 
-    all_sales, regional_sales, product_sales, overall_totals = await asyncio.gather(
+    source_results = await asyncio.gather(
 
         call_mcp_tool("fetch_all_sales"),
 
@@ -1017,18 +1392,16 @@ async def parallel_analysis_node(state: AgentState):
                     FROM sales
                 """
             }
-        )
+        ),
+
+        return_exceptions=True
+    )
+
+    all_sales, regional_sales, product_sales, totals = (
+        _handle_parallel_source_results(source_results)
     )
 
     logger.info("Parallel source data collection completed")
-
-    totals = overall_totals
-
-    if isinstance(totals, list) and totals:
-        totals = totals[0]
-
-    if not isinstance(totals, dict):
-        totals = {}
 
     if isinstance(product_sales, dict):
 
@@ -1152,6 +1525,8 @@ async def parallel_analysis_node(state: AgentState):
 
     async def product_analyst():
 
+        agent_start = time.perf_counter()
+
         logger.info("Product analyst started")
 
         prompt = f"""
@@ -1193,14 +1568,16 @@ Format:
             if not isinstance(parsed, dict):
                 raise ValueError("Invalid product analysis")
 
-            logger.info("Product analyst completed")
+            logger.info("Product analyst completed | duration=%.3fs", time.perf_counter() - agent_start)
 
             return parsed
 
-        except Exception:
+        except Exception as exc:
 
-            logger.exception(
-                "Product analyst LLM failed | using SQL-based fallback"
+            logger.error(
+                "Product analyst LLM failed | using SQL-based fallback | duration=%.3fs | error_type=%s",
+                time.perf_counter() - agent_start,
+                type(exc).__name__
             )
 
             return product_fallback
@@ -1210,6 +1587,8 @@ Format:
     # --------------------------------------------------
 
     async def region_analyst():
+
+        agent_start = time.perf_counter()
 
         logger.info("Regional analyst started")
 
@@ -1252,14 +1631,16 @@ Format:
             if not isinstance(parsed, dict):
                 raise ValueError("Invalid regional analysis")
 
-            logger.info("Regional analyst completed")
+            logger.info("Regional analyst completed | duration=%.3fs", time.perf_counter() - agent_start)
 
             return parsed
 
-        except Exception:
+        except Exception as exc:
 
-            logger.exception(
-                "Regional analyst LLM failed | using SQL-based fallback"
+            logger.error(
+                "Regional analyst LLM failed | using SQL-based fallback | duration=%.3fs | error_type=%s",
+                time.perf_counter() - agent_start,
+                type(exc).__name__
             )
 
             return region_fallback
@@ -1270,6 +1651,8 @@ Format:
 
     async def sql_analyst():
 
+        agent_start = time.perf_counter()
+
         logger.info("SQL analyst validation started")
 
         result = {
@@ -1278,7 +1661,7 @@ Format:
             "regional_totals": regional_sales
         }
 
-        logger.info("SQL analyst validation completed")
+        logger.info("SQL analyst validation completed | duration=%.3fs", time.perf_counter() - agent_start)
 
         return result
 
@@ -1348,10 +1731,11 @@ Required JSON:
 
         logger.info("LLM final synthesis completed")
 
-    except Exception:
+    except Exception as exc:
 
-        logger.exception(
-            "Final synthesis LLM failed | using deterministic fallback"
+        logger.error(
+            "Final synthesis LLM failed | using deterministic fallback | error_type=%s",
+            type(exc).__name__
         )
 
         total_records = totals.get("total_records", 0) or 0
@@ -1439,7 +1823,7 @@ Required JSON:
 
 
 # --------------------------------------------------
-# RESPONSE NODE — STANDARDIZED API RESPONSE
+# RESPONSE NODE â€” STANDARDIZED API RESPONSE
 # --------------------------------------------------
 
 def response_node(state: AgentState):
@@ -1518,67 +1902,183 @@ def response_node(state: AgentState):
 
         elif agent == "sales_analytics":
 
-            analytics_data = result.get(
-                "analytics_data", {}
-            )
+            analytics_data = result.get("analytics_data", {})
+            business_analysis = result.get("business_analysis", {})
+            report_type = result.get("report_type", "overall")
 
-            business_analysis = result.get(
-                "business_analysis", {}
-            )
-
-            overall = analytics_data.get("overall", {})
-
-            total_revenue = overall.get("total_revenue", 0) or 0
-            total_transactions = overall.get("total_transactions", 0) or 0
-            total_units = overall.get("total_units_sold", 0) or 0
+            key_findings = business_analysis.get("key_findings", [])
+            risks = business_analysis.get("risks", [])
+            recommendations = business_analysis.get("recommendations", [])
 
             executive_summary = business_analysis.get(
                 "executive_summary",
                 "Sales analytics completed."
             )
 
-            key_findings = business_analysis.get("key_findings", [])
-            risks = business_analysis.get("risks", [])
-            recommendations = business_analysis.get("recommendations", [])
+            if report_type == "monthly":
 
-            answer_parts = [
-                executive_summary,
-                "",
-                (
-                    f"Total revenue: INR {total_revenue:,.2f}"
-                    f" | Transactions: {total_transactions}"
-                    f" | Units sold: {total_units}"
-                )
-            ]
-
-            if key_findings:
-                answer_parts.extend(["", "Key Findings:"])
-                answer_parts.extend(
-                    f"- {finding}" for finding in key_findings
+                monthly_rows = analytics_data.get(
+                    "monthly_performance", []
                 )
 
-            if risks:
-                answer_parts.extend(["", "Business Risks:"])
-                answer_parts.extend(
-                    f"- {risk}" for risk in risks
-                )
+                answer_parts = [
+                    executive_summary,
+                    "",
+                    "Monthly Performance:"
+                ]
 
-            if recommendations:
-                answer_parts.extend(["", "Recommendations:"])
-                answer_parts.extend(
-                    f"- {recommendation}" for recommendation in recommendations
-                )
+                for row in monthly_rows:
+                    month = row.get("month", "Unknown")
+                    revenue = float(row.get("revenue", 0) or 0)
+                    units = int(row.get("units_sold", 0) or 0)
+                    transactions = int(
+                        row.get("total_transactions", 0) or 0
+                    )
 
-            answer = "\n".join(answer_parts)
+                    answer_parts.append(
+                        f"- {month}: INR {revenue:,.2f} revenue"
+                        f" | {units} units sold"
+                        f" | {transactions} transactions"
+                    )
 
-            data = {
-                **analytics_data,
-                "business_analysis": business_analysis
-            }
+                if key_findings:
+                    answer_parts.extend(["", "Key Findings:"])
 
-            total_records = total_transactions
+                    high_low_findings = [
+                        finding
+                        for finding in key_findings
+                        if not (
+                            finding.startswith("Revenue change from")
+                            or finding.startswith("Unit sales change from")
+                            or finding.startswith("Average transaction value change from")
+                        )
+                    ]
+
+                    answer_parts.extend(
+                        f"- {finding}" for finding in high_low_findings
+                    )
+
+                if len(monthly_rows) > 1:
+                    month_names = {
+                        "01": "Jan", "02": "Feb", "03": "Mar",
+                        "04": "Apr", "05": "May", "06": "Jun",
+                        "07": "Jul", "08": "Aug", "09": "Sep",
+                        "10": "Oct", "11": "Nov", "12": "Dec",
+                    }
+
+                    answer_parts.extend([
+                        "",
+                        "Month-over-Month Comparison:",
+                        "Comparison | Revenue growth | Units growth | ATV growth",
+                        "--- | ---: | ---: | ---:",
+                    ])
+
+                    for previous_month, latest_month in zip(
+                        monthly_rows,
+                        monthly_rows[1:]
+                    ):
+                        previous_revenue = float(
+                            previous_month.get("revenue", 0) or 0
+                        )
+                        latest_revenue = float(
+                            latest_month.get("revenue", 0) or 0
+                        )
+                        previous_units = float(
+                            previous_month.get("units_sold", 0) or 0
+                        )
+                        latest_units = float(
+                            latest_month.get("units_sold", 0) or 0
+                        )
+                        previous_atv = float(
+                            previous_month.get("average_transaction_value", 0) or 0
+                        )
+                        latest_atv = float(
+                            latest_month.get("average_transaction_value", 0) or 0
+                        )
+
+                        def format_growth(current, previous):
+                            if previous == 0:
+                                return "N/A"
+                            return f"{((current - previous) / previous) * 100:+.2f}%"
+
+                        previous_label = month_names.get(
+                            str(previous_month.get("month", ""))[-2:],
+                            str(previous_month.get("month", "Unknown"))
+                        )
+                        latest_label = month_names.get(
+                            str(latest_month.get("month", ""))[-2:],
+                            str(latest_month.get("month", "Unknown"))
+                        )
+
+                        answer_parts.append(
+                            f"{previous_label} → {latest_label} | "
+                            f"{format_growth(latest_revenue, previous_revenue)} | "
+                            f"{format_growth(latest_units, previous_units)} | "
+                            f"{format_growth(latest_atv, previous_atv)}"
+                        )
+
+                if risks:
+                    answer_parts.extend(["", "Business Risks:"])
+                    answer_parts.extend(
+                        f"- {risk}" for risk in risks
+                    )
+
+                if recommendations:
+                    answer_parts.extend(["", "Recommendations:"])
+                    answer_parts.extend(
+                        f"- {item}" for item in recommendations
+                    )
+
+                answer = "\n".join(answer_parts)
+                data = monthly_rows
+                total_records = len(monthly_rows)
+
+            else:
+
+                overall = analytics_data.get("overall", {})
+
+                total_revenue = overall.get("total_revenue", 0) or 0
+                total_transactions = overall.get("total_transactions", 0) or 0
+                total_units = overall.get("total_units_sold", 0) or 0
+
+                answer_parts = [
+                    executive_summary,
+                    "",
+                    (
+                        f"Total revenue: INR {total_revenue:,.2f}"
+                        f" | Transactions: {total_transactions}"
+                        f" | Units sold: {total_units}"
+                    )
+                ]
+
+                if key_findings:
+                    answer_parts.extend(["", "Key Findings:"])
+                    answer_parts.extend(
+                        f"- {finding}" for finding in key_findings
+                    )
+
+                if risks:
+                    answer_parts.extend(["", "Business Risks:"])
+                    answer_parts.extend(
+                        f"- {risk}" for risk in risks
+                    )
+
+                if recommendations:
+                    answer_parts.extend(["", "Recommendations:"])
+                    answer_parts.extend(
+                        f"- {item}" for item in recommendations
+                    )
+
+                answer = "\n".join(answer_parts)
+
+                data = {
+                    **analytics_data,
+                    "business_analysis": business_analysis
+                }
+
+                total_records = total_transactions
+
             generated_sql = None
-
         elif agent == "sales_analysis":
 
             answer = result.get(

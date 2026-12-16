@@ -5,14 +5,10 @@ from google.genai import types
 from app.config import settings
 
 
-if not settings.GEMINI_API_KEY:
-    raise ValueError(
-        "GEMINI_API_KEY not found. Check your project .env file."
-    )
-
-
-client = genai.Client(
-    api_key=settings.GEMINI_API_KEY
+client = (
+    genai.Client(api_key=settings.GEMINI_API_KEY)
+    if settings.GEMINI_API_KEY
+    else None
 )
 
 MODEL_NAME = settings.GEMINI_MODEL
@@ -23,6 +19,9 @@ async def generate_response(
     system_instruction: str = "You are a precise AI assistant.",
     json_mode: bool = False
 ) -> str:
+
+    if client is None:
+        raise RuntimeError("Gemini provider is not configured.") from None
 
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,

@@ -26,8 +26,11 @@ async def process_chat_message(
             "status": "success"
         }
 
-    except Exception:
-        logger.exception("Chat workflow failed")
+    except Exception as exc:
+        logger.error(
+            "Chat workflow failed | error_type=%s",
+            type(exc).__name__
+        )
 
         return {
             "user_message": message,

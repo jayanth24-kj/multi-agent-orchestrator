@@ -4,13 +4,11 @@ from groq import AsyncGroq
 from app.config import settings
 
 
-if not settings.GROQ_API_KEY:
-    raise ValueError(
-        "GROQ_API_KEY not found. Check your project .env file."
-    )
-
-
-client = AsyncGroq(api_key=settings.GROQ_API_KEY)
+client = (
+    AsyncGroq(api_key=settings.GROQ_API_KEY)
+    if settings.GROQ_API_KEY
+    else None
+)
 
 MODEL_NAME = settings.GROQ_MODEL
 
@@ -20,6 +18,9 @@ async def generate_response(
     system_instruction: str = "You are a precise AI assistant.",
     json_mode: bool = True
 ) -> str:
+
+    if client is None:
+        raise RuntimeError("Groq provider is not configured.") from None
 
     if json_mode:
         system_instruction += (

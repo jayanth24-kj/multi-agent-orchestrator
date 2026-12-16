@@ -1,4 +1,5 @@
 
+import asyncio
 import json
 import logging
 import os
@@ -14,6 +15,9 @@ from app.services.sql_query_service import generate_sql
 
 
 logger = logging.getLogger(__name__)
+
+MCP_INITIALIZATION_TIMEOUT_SECONDS = 15
+MCP_TOOL_TIMEOUT_SECONDS = 30
 
 
 # --------------------------------------------------
@@ -88,7 +92,7 @@ INSTRUCTIONS:
 8. Keep the answer concise and useful.
 9. Preserve the actual values from the SQL results.
 10. All monetary amounts are in Indian Rupees (INR).
-11. Use the ₹ symbol for monetary amounts. Never use $ or USD.
+11. Use the â‚¹ symbol for monetary amounts. Never use $ or USD.
 12. Use Indian number formatting for monetary amounts.
 
 Return ONLY one valid JSON object in this format:
@@ -167,35 +171,27 @@ async def run_sql_agent(
 
             async with ClientSession(read, write) as session:
 
-                await session.initialize()
+                await asyncio.wait_for(session.initialize(), timeout=MCP_INITIALIZATION_TIMEOUT_SECONDS)
 
-                result = await session.call_tool(
-                    "execute_sales_query",
-                    arguments={
-                        "query": sql_query
-                    }
+                result = await asyncio.wait_for(
+                    session.call_tool(
+                        "execute_sales_query",
+                        arguments={
+                            "query": sql_query
+                        }
+                    ),
+                    timeout=MCP_TOOL_TIMEOUT_SECONDS
                 )
 
                 if result.isError:
 
-                    error_messages = [
-                        item.text
-                        for item in result.content
-                        if hasattr(item, "text")
-                    ]
-
-                    error_detail = "\n".join(error_messages)
-
                     logger.error(
-                        "MCP tool execution returned an error. "
-                        "Generated SQL: %s | MCP Error: %s",
-                        sql_query,
-                        error_detail or "No error details returned"
+                        "MCP tool execution returned an error | error_type=ToolExecutionError"
                     )
 
                     raise RuntimeError(
-                        f"MCP SQL execution failed: {error_detail}"
-                    )
+                        "MCP SQL execution failed."
+                    ) from None
 
                 query_results = []
 
@@ -216,14 +212,14 @@ async def run_sql_agent(
 
     except Exception as exc:
 
-        logger.exception(
-            "SQL execution failed for question: %s",
-            user_question
+        logger.error(
+            "SQL execution failed | error_type=%s",
+            type(exc).__name__
         )
 
         raise RuntimeError(
-            f"Unable to execute the generated SQL query: {exc}"
-        ) from exc
+            "Unable to execute the generated SQL query."
+        ) from None
 
     # STEP 3: Generate natural-language answer
 

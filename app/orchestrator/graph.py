@@ -167,20 +167,17 @@ async def run_workflow(
             "provider_usage": provider_usage
         }
 
-    except Exception:
+    except Exception as exc:
 
         execution_time = (
             time.perf_counter() - workflow_start
         )
 
-        logger.exception(
-            (
-                "Workflow failed | "
-                "conversation_id=%s | "
-                "duration=%.3fs"
-            ),
+        logger.error(
+            "Workflow failed | conversation_id=%s | duration=%.3fs | error_type=%s",
             conversation_id,
-            execution_time
+            execution_time,
+            type(exc).__name__
         )
 
         raise

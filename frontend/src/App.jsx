@@ -201,8 +201,8 @@ const normalizeAnalytics = (raw) => {
     ),
     average: Number(
   firstValue(summary, [
-    "average_revenue_per_unit",
-    "avg_revenue_per_unit",
+    "average_transaction_value",
+    "avg_transaction_value",
     "average_order_value",
     "average",
   ], 0)
@@ -777,11 +777,8 @@ function OverviewPage({ analytics, loading, onNavigate }) {
         />
 
         <MetricCard
-          label="Avg. Revenue / Unit"
-          value={compactMoney(
-            analytics.average ||
-              (analytics.units ? analytics.revenue / analytics.units : 0)
-          )}
+          label="Avg. Transaction Value"
+          value={compactMoney(analytics.average)}
           change="Live data"
           icon={Zap}
           accent="text-orange-300 bg-orange-400"
@@ -942,9 +939,21 @@ function OverviewPage({ analytics, loading, onNavigate }) {
   );
 }
 
-function parseAssistantPayload(result) {
-  let payload = result || {};
 
+function parseAssistantPayload(result) {
+  // Backend can return either a nested response or a flat response.
+  let payload = result?.response ?? result ?? {};
+
+  // Handle JSON-string responses if the backend returns them.
+  if (typeof payload === "string") {
+    try {
+      payload = JSON.parse(payload);
+    } catch {
+      payload = { answer: payload };
+    }
+  }
+
+  // Handle JSON stored inside the answer field.
   if (typeof payload.answer === "string") {
     try {
       const parsed = JSON.parse(payload.answer);
@@ -952,18 +961,21 @@ function parseAssistantPayload(result) {
       if (
         parsed &&
         typeof parsed === "object" &&
-        ("answer" in parsed || "data" in parsed || "metadata" in parsed)
+        (
+          "answer" in parsed ||
+          "data" in parsed ||
+          "metadata" in parsed
+        )
       ) {
         payload = { ...payload, ...parsed };
       }
     } catch {
-      // Normal natural-language response.
+      // Keep normal natural-language answers unchanged.
     }
   }
 
   const answer =
     payload.answer ??
-    payload.response ??
     payload.message ??
     payload.result ??
     payload.output ??
@@ -976,11 +988,13 @@ function parseAssistantPayload(result) {
         : answer && typeof answer === "object" && answer.answer
           ? String(answer.answer)
           : JSON.stringify(answer, null, 2),
+
     data: Array.isArray(payload.data) ? payload.data : [],
     metadata: payload.metadata || {},
     raw: payload,
   };
 }
+
 
 function displayCell(value) {
   if (value === null || value === undefined) return "—";
@@ -1064,10 +1078,69 @@ function AssistantResponse({ item }) {
   const sql = metadata.generated_sql;
   const firstRow = rows[0];
 
+  // Regional breakdown detection
+  const isRegionalBreakdown =
+    agent === "region_analyst" &&
+    rows.length > 0 &&
+    rows.every(
+      (row) =>
+        row &&
+        typeof row === "object" &&
+        ("total_units" in row || "units_sold" in row) &&
+        ("total_revenue" in row || "revenue" in row)
+    );
+
+  // Calculate totals across all regions
+  const totalUnits = isRegionalBreakdown
+    ? rows.reduce(
+        (sum, row) =>
+          sum + Number(row.total_units ?? row.units_sold ?? 0),
+        0
+      )
+    : 0;
+
+  const totalRevenue = isRegionalBreakdown
+    ? rows.reduce(
+        (sum, row) =>
+          sum + Number(row.total_revenue ?? row.revenue ?? 0),
+        0
+      )
+    : 0;
+
+  // Monthly breakdown detection and aggregate totals
+  const isMonthlyBreakdown =
+    !isRegionalBreakdown &&
+    rows.length > 0 &&
+    rows.every(
+      (row) =>
+        row &&
+        typeof row === "object" &&
+        "month" in row &&
+        "units_sold" in row &&
+        "revenue" in row
+    );
+
+  const monthlyTotalRevenue = isMonthlyBreakdown
+    ? rows.reduce((sum, row) => sum + Number(row.revenue || 0), 0)
+    : 0;
+
+  const monthlyTotalUnits = isMonthlyBreakdown
+    ? rows.reduce((sum, row) => sum + Number(row.units_sold || 0), 0)
+    : 0;
+
+  const monthlyTotalTransactions = isMonthlyBreakdown
+    ? rows.reduce(
+        (sum, row) => sum + Number(row.total_transactions || 0),
+        0
+      )
+    : 0;
+
+
 const responseLines = String(item.content || "").split(/\r?\n/);
 
 const sectionHeadings = [
   "Key Findings",
+  "Month-over-Month Comparison",
   "Business Risks",
   "Recommendations",
 ];
@@ -1106,16 +1179,22 @@ const hasStructuredSections = responseSections.length > 0;
 
 
   const revenueEntry =
+    !isRegionalBreakdown &&
+    !isMonthlyBreakdown &&
     firstRow &&
     Object.entries(firstRow).find(
       ([key, value]) =>
-        /revenue|sales|amount|total/i.test(key) &&
+        /revenue|sales|amount/i.test(key) &&
         typeof value === "number"
     );
 
-  const primaryValue = revenueEntry?.[1];
-  const primaryLabel = revenueEntry?.[0]?.replaceAll("_", " ");
+  const primaryValue = isMonthlyBreakdown
+    ? monthlyTotalRevenue
+    : revenueEntry?.[1];
 
+  const primaryLabel = isMonthlyBreakdown
+    ? "Total Revenue"
+    : revenueEntry?.[0]?.replaceAll("_", " ");
   const copySql = async () => {
     if (!sql) return;
 
@@ -1152,7 +1231,7 @@ const hasStructuredSections = responseSections.length > 0;
       </div>
 
       <div className="p-5">
-        
+
 {hasStructuredSections ? (
   <div className="space-y-4">
     {introLines.length > 0 && (
@@ -1201,17 +1280,55 @@ const hasStructuredSections = responseSections.length > 0;
             </h3>
           </div>
 
-          <ul className="space-y-2.5">
-            {section.items.map((item, index) => (
-              <li
-                key={index}
-                className="flex gap-2.5 text-sm leading-6 text-slate-300"
-              >
-                <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-violet-400" />
-                <span>{item}</span>
-              </li>
-            ))}
-          </ul>
+          {section.title === "Month-over-Month Comparison" ? (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[520px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-white/10 text-slate-400">
+                    {section.items
+                      .filter((line) => line.includes("|"))
+                      .slice(0, 1)
+                      .flatMap((line) => line.split("|").map((cell) => cell.trim()))
+                      .map((heading, index) => (
+                        <th key={index} className="px-3 py-3 font-semibold">
+                          {heading}
+                        </th>
+                      ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {section.items
+                    .filter((line) => line.includes("|"))
+                    .slice(1)
+                    .filter((line) => !/^\s*[-:| ]+\s*$/.test(line))
+                    .map((line, rowIndex) => (
+                      <tr
+                        key={rowIndex}
+                        className="border-b border-white/[0.06] text-slate-300"
+                      >
+                        {line.split("|").map((cell, cellIndex) => (
+                          <td key={cellIndex} className="whitespace-nowrap px-3 py-3">
+                            {cell.trim()}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <ul className="space-y-2.5">
+              {section.items.map((item, index) => (
+                <li
+                  key={index}
+                  className="flex gap-2.5 text-sm leading-6 text-slate-300"
+                >
+                  <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-violet-400" />
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       );
     })}
@@ -1222,7 +1339,27 @@ const hasStructuredSections = responseSections.length > 0;
   </p>
 )}
 
-        {primaryValue !== undefined && (
+        {isRegionalBreakdown ? (
+          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="rounded-xl border border-violet-400/15 bg-gradient-to-br from-violet-500/[0.10] to-cyan-500/[0.04] p-4">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
+                Total Units Sold
+              </p>
+              <p className="mt-2 text-2xl font-bold tracking-tight text-white">
+                {displayCell(totalUnits)}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-violet-400/15 bg-gradient-to-br from-violet-500/[0.10] to-cyan-500/[0.04] p-4">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
+                Total Revenue
+              </p>
+              <p className="mt-2 text-2xl font-bold tracking-tight text-white">
+                {money(totalRevenue)}
+              </p>
+            </div>
+          </div>
+        ) : primaryValue !== undefined && (
           <div className="mt-4 rounded-xl border border-violet-400/15 bg-gradient-to-br from-violet-500/[0.10] to-cyan-500/[0.04] p-4">
             <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
               {primaryLabel || "Key result"}
@@ -1232,17 +1369,30 @@ const hasStructuredSections = responseSections.length > 0;
               {money(primaryValue)}
             </p>
 
-            {firstRow &&
+            {isMonthlyBreakdown ? (
+              <>
+                <p className="mt-1 text-xs text-violet-200">
+                  {rows.length} months
+                </p>
+                <p className="mt-1 text-xs text-violet-200">
+                  Total Units Sold: {displayCell(monthlyTotalUnits)}
+                </p>
+                <p className="mt-1 text-xs text-violet-200">
+                  Total Transactions: {displayCell(monthlyTotalTransactions)}
+                </p>
+              </>
+            ) : (
+              firstRow &&
               Object.entries(firstRow)
                 .filter(([key]) => !/revenue|sales|amount|total/i.test(key))
                 .map(([key, value]) => (
                   <p key={key} className="mt-1 text-xs text-violet-200">
                     {key.replaceAll("_", " ")}: {displayCell(value)}
                   </p>
-                ))}
+                ))
+            )}
           </div>
         )}
-
         <StructuredResultTable rows={rows} />
 
         {sql && (
@@ -1752,7 +1902,7 @@ function AnalyticsPage({
           />
         </div>
       )}
-      
+
         {/* BUSINESS INSIGHTS */}
         {analytics.insights?.length > 0 && (
           <Panel className="mb-5 p-6">
@@ -1786,6 +1936,20 @@ function AnalyticsPage({
                     <p className="mt-2 text-sm leading-6 text-slate-400">
                       {insight.description || insight.message || ""}
                     </p>
+
+                    {insight.value !== null && insight.value !== undefined && (
+                      <div className="mt-3 border-t border-white/[0.08] pt-3">
+                        <span className="text-xs font-semibold text-violet-300">
+                          {typeof insight.value === "number"
+                            ? insight.value.toLocaleString("en-IN")
+                            : insight.value}
+                          {typeof insight.value === "number" &&
+                          (insight.title || "").toLowerCase().includes("contribution")
+                            ? "%"
+                            : ""}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 );
               })}

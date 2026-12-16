@@ -1,4 +1,4 @@
-
+﻿
 from uuid import UUID
 
 import pytest
@@ -12,6 +12,45 @@ def client():
     with TestClient(app) as test_client:
         yield test_client
 
+
+
+# --------------------------------------------------
+# Application lifecycle tests
+# --------------------------------------------------
+
+def test_application_startup_and_shutdown_logging(caplog):
+
+    import logging
+    from app.config import settings
+
+    with caplog.at_level(logging.INFO, logger="app.main"):
+        with TestClient(app):
+            messages_during_startup = [
+                record.getMessage()
+                for record in caplog.records
+                if record.name == "app.main"
+            ]
+
+        messages_after_shutdown = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "app.main"
+        ]
+
+    assert any(
+        "Multi-Agent Orchestrator starting..." in message
+        for message in messages_during_startup
+    )
+
+    assert any(
+        f"Environment: {settings.APP_ENV}" in message
+        for message in messages_during_startup
+    )
+
+    assert any(
+        "Multi-Agent Orchestrator shutting down..." in message
+        for message in messages_after_shutdown
+    )
 
 # --------------------------------------------------
 # Root and health endpoint tests
@@ -311,4 +350,106 @@ def test_sales_summary_handles_service_failure(client, monkeypatch):
     assert response.status_code == 500
     assert response.json()["detail"] == (
         "Unable to retrieve sales analytics"
+    )
+
+
+# --------------------------------------------------
+# Centralized API error handling tests
+# --------------------------------------------------
+
+def test_api_responses_include_request_id(client):
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert UUID(response.headers["X-Request-ID"])
+
+
+def test_validation_errors_are_sanitized(client):
+
+    response = client.post(
+        "/chat",
+        json={"message": "a" * 2001}
+    )
+
+    assert response.status_code == 422
+
+    result = response.json()
+
+    assert result["detail"] == "Request validation failed"
+    assert result["errors"]
+    assert result["request_id"] == response.headers["X-Request-ID"]
+
+    for error in result["errors"]:
+        assert "input" not in error
+        assert "ctx" not in error
+
+
+def test_unexpected_api_exception_returns_safe_response(
+    client,
+    monkeypatch
+):
+
+    async def mock_process_chat_message(message, conversation_id):
+        raise RuntimeError("Sensitive internal database details")
+
+    monkeypatch.setattr(
+        "app.routers.chat.process_chat_message",
+        mock_process_chat_message
+    )
+
+    with TestClient(app, raise_server_exceptions=False) as safe_client:
+        response = safe_client.post(
+            "/chat",
+            json={"message": "Analyze sales"}
+        )
+
+    assert response.status_code == 500
+
+    result = response.json()
+
+    assert result["detail"] == "Internal server error"
+    assert result["request_id"]
+    assert result["request_id"] == response.headers["X-Request-ID"]
+
+    assert "Sensitive internal database details" not in response.text
+
+
+
+# --------------------------------------------------
+# Request lifecycle logging tests
+# --------------------------------------------------
+
+def test_request_lifecycle_logging(client, caplog):
+
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="app.main"):
+        response = client.get("/health")
+
+    assert response.status_code == 200
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.main"
+    ]
+
+    assert any(
+        "API request started" in message
+        and "method=GET" in message
+        and "path=/health" in message
+        for message in messages
+    )
+
+    assert any(
+        "API request completed" in message
+        and "status=200" in message
+        and "duration_ms=" in message
+        for message in messages
+    )
+
+    assert any(
+        "request_id=" in message
+        for message in messages
     )

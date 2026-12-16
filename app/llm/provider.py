@@ -1,4 +1,5 @@
 
+import asyncio
 import json
 import logging
 from contextvars import ContextVar
@@ -75,6 +76,24 @@ def is_non_retryable_error(error: Exception) -> bool:
     return status_code in (400, 401, 403, 404, 422)
 
 
+def is_retryable_error(error: Exception) -> bool:
+    status_code = getattr(error, "status_code", None)
+
+    if status_code is not None:
+        return (
+            status_code in (408, 429)
+            or 500 <= status_code <= 599
+        )
+
+    return isinstance(
+        error,
+        (TimeoutError, ConnectionError, asyncio.TimeoutError)
+    )
+
+
+MAX_GEMINI_ATTEMPTS = 3
+GEMINI_RETRY_BASE_DELAY_SECONDS = 1
+
 async def generate_response(
     prompt: str,
     system_instruction: str = "You are a precise AI assistant.",
@@ -83,47 +102,67 @@ async def generate_response(
 ) -> str:
 
     _current_provider.set(None)
-    gemini_error_message = None
+    # Provider errors are logged using safe metadata only.
 
-    # Primary provider: Gemini
-    try:
-        logger.info(
-            "Agent '%s' attempting Gemini.",
-            agent_name
-        )
+    # Primary provider: Gemini with bounded retries.
+    for attempt in range(MAX_GEMINI_ATTEMPTS):
 
-        response = await generate_gemini_response(
-            prompt=prompt,
-            system_instruction=system_instruction,
-            json_mode=json_mode
-        )
+        try:
+            logger.info(
+                "Agent '%s' attempting Gemini | attempt=%s/%s",
+                agent_name,
+                attempt + 1,
+                MAX_GEMINI_ATTEMPTS
+            )
 
-        response = validate_response(response, json_mode)
+            response = await generate_gemini_response(
+                prompt=prompt,
+                system_instruction=system_instruction,
+                json_mode=json_mode
+            )
 
-        record_provider("gemini", agent_name)
+            response = validate_response(response, json_mode)
+            record_provider("gemini", agent_name)
 
-        logger.info(
-            "Agent '%s' completed using Gemini.",
-            agent_name
-        )
+            logger.info(
+                "Agent '%s' completed using Gemini.",
+                agent_name
+            )
 
-        return response
+            return response
 
-    except Exception as error:
-        gemini_error_message = str(error)
+        except Exception as error:
 
-        logger.warning(
-            "Gemini failed for agent '%s': %s",
-            agent_name,
-            error
-        )
 
-        if is_non_retryable_error(error):
-            raise LLMProviderError(
-                f"Gemini returned a non-retryable error: {error}"
-            ) from error
+            logger.warning(
+                "Gemini failed for agent '%s' | attempt=%s/%s | error_type=%s | status_code=%s",
+                agent_name,
+                attempt + 1,
+                MAX_GEMINI_ATTEMPTS,
+                type(error).__name__,
+                getattr(error, "status_code", "unknown")
+            )
 
-    # Fallback provider: Groq
+            if is_non_retryable_error(error):
+                raise LLMProviderError(
+                    "Gemini returned a non-retryable error."
+                ) from None
+
+            if not is_retryable_error(error):
+                break
+
+            if attempt < MAX_GEMINI_ATTEMPTS - 1:
+                delay = GEMINI_RETRY_BASE_DELAY_SECONDS * (2 ** attempt)
+
+                logger.warning(
+                    "Retrying Gemini for agent '%s' in %.1f seconds.",
+                    agent_name,
+                    delay
+                )
+
+                await asyncio.sleep(delay)
+
+    # Fallback provider: Groq.
     try:
         logger.info(
             "Agent '%s' attempting Groq fallback.",
@@ -137,7 +176,6 @@ async def generate_response(
         )
 
         response = validate_response(response, json_mode)
-
         record_provider("groq", agent_name)
 
         logger.info(
@@ -156,7 +194,5 @@ async def generate_response(
         )
 
         raise LLMProviderError(
-            "All LLM providers failed.\n"
-            f"Gemini error: {gemini_error_message}\n"
-            f"Groq error: {groq_error}"
-        ) from groq_error
+            "All configured LLM providers failed. Check server logs for safe diagnostic details."
+        ) from None
