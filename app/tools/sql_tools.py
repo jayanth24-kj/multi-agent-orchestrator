@@ -28,21 +28,31 @@ def get_sales_data():
         connection.close()
 
 
-def get_sales_by_region():
+def get_sales_by_region(region: str | None = None):
 
     connection = get_connection()
     cursor = connection.cursor()
 
     try:
-        cursor.execute("""
+        query = """
             SELECT
                 region,
                 SUM(quantity) AS total_units,
                 SUM(quantity * unit_price) AS total_revenue
             FROM sales
+        """
+        parameters = ()
+
+        if region:
+            query += " WHERE LOWER(region) = LOWER(?)"
+            parameters = (region.strip(),)
+
+        query += """
             GROUP BY region
             ORDER BY total_revenue DESC
-        """)
+        """
+
+        cursor.execute(query, parameters)
 
         records = cursor.fetchall()
 

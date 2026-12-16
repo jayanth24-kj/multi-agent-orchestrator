@@ -747,7 +747,15 @@ async def supervisor_node(state: AgentState):
         matches_phrase(region_phrases)
     )
 
-    if matches_phrase(region_phrases):
+    specific_region_requested = bool(
+        re.search(
+            r"\b(?:sales?|revenue|units?)\s+(?:in|for|from)\s+(?:the\s+)?(?:north|south|east|west)\b"
+            r"|\b(?:north|south|east|west)\s+region\b",
+            query
+        )
+    )
+
+    if matches_phrase(region_phrases) or specific_region_requested:
         return route_to(
             "region_analyst",
             "Regional sales breakdown requested."
@@ -1150,16 +1158,34 @@ async def region_analyst_node(state: AgentState):
 
     logger.info("Region analyst agent started")
 
-    regional_data = await call_mcp_tool(
-        "fetch_sales_by_region"
+    user_message = state.get("user_message", "")
+
+    region_match = re.search(
+        r"\b(north|south|east|west)\b",
+        user_message,
+        re.IGNORECASE
     )
 
-    logger.info("Region analyst agent completed")
+    arguments = (
+        {"region": region_match.group(1).title()}
+        if region_match
+        else {}
+    )
+
+    regional_data = await call_mcp_tool(
+        "fetch_sales_by_region",
+        arguments=arguments
+    )
+
+    logger.info(
+        "Region analyst agent completed | requested_region=%s | records=%s",
+        arguments.get("region", "all"),
+        len(regional_data) if isinstance(regional_data, list) else 0
+    )
 
     return {
         "tool_result": regional_data
     }
-
 
 # --------------------------------------------------
 # SQL AGENT NODE

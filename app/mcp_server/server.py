@@ -17,9 +17,10 @@ def fetch_all_sales():
 
 
 @mcp.tool()
-def fetch_sales_by_region():
-    """Get total units sold and revenue grouped by region."""
-    return get_sales_by_region()
+def fetch_sales_by_region(region: str | None = None):
+    """Get sales grouped by region, optionally filtered to one region."""
+    return get_sales_by_region(region=region)
+
 
 
 @mcp.tool()

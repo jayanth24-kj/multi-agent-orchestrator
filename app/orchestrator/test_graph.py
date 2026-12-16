@@ -459,3 +459,86 @@ async def test_monthly_only_report_isolated_from_other_analytics(monkeypatch):
         "Revenue change from 2026-01 to 2026-02" in finding
         for finding in analysis["key_findings"]
     )
+
+@pytest.mark.asyncio
+async def test_region_analyst_passes_requested_region(monkeypatch):
+    captured = {}
+
+    async def fake_call_mcp_tool(tool_name, arguments=None):
+        captured["tool_name"] = tool_name
+        captured["arguments"] = arguments
+        return [
+            {
+                "region": "South",
+                "total_units": 57,
+                "total_revenue": 1446000
+            }
+        ]
+
+    monkeypatch.setattr(
+        orchestrator_nodes,
+        "call_mcp_tool",
+        fake_call_mcp_tool
+    )
+
+    result = await orchestrator_nodes.region_analyst_node({
+        "user_message": "Show me South region sales"
+    })
+
+    assert captured["tool_name"] == "fetch_sales_by_region"
+    assert captured["arguments"] == {"region": "South"}
+    assert result["tool_result"][0]["region"] == "South"
+
+
+@pytest.mark.asyncio
+async def test_region_analyst_keeps_generic_all_region_request(monkeypatch):
+    captured = {}
+
+    async def fake_call_mcp_tool(tool_name, arguments=None):
+        captured["tool_name"] = tool_name
+        captured["arguments"] = arguments
+        return [
+            {"region": "South"},
+            {"region": "North"},
+            {"region": "East"},
+            {"region": "West"}
+        ]
+
+    monkeypatch.setattr(
+        orchestrator_nodes,
+        "call_mcp_tool",
+        fake_call_mcp_tool
+    )
+
+    result = await orchestrator_nodes.region_analyst_node({
+        "user_message": "Show sales by region"
+    })
+
+    assert captured["tool_name"] == "fetch_sales_by_region"
+    assert captured["arguments"] == {}
+    assert len(result["tool_result"]) == 4
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Show me South region sales",
+        "Show sales for South",
+        "Show revenue in North"
+    ]
+)
+@pytest.mark.asyncio
+async def test_supervisor_routes_specific_region_requests(
+    message
+):
+    state = {
+        "messages": [HumanMessage(content=message)],
+        "user_message": message,
+        "next_agent": "",
+        "tool_result": None,
+        "final_response": {}
+    }
+
+    result = await supervisor_node(state)
+
+    assert result["next_agent"] == "region_analyst"

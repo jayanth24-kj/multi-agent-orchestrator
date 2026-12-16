@@ -117,3 +117,19 @@ async def test_mcp_execute_sales_query():
             assert len(records) == 3
             assert records[0]["product"] == "Laptop"
             assert records[0]["total_revenue"] == 1925000
+
+@pytest.mark.asyncio
+async def test_mcp_fetch_sales_by_region_filters_south():
+    async with stdio_client(server_params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+
+            result = await session.call_tool(
+                "fetch_sales_by_region",
+                arguments={"region": "South"}
+            )
+
+            records = parse_tool_records(result)
+
+            assert len(records) == 1
+            assert records[0]["region"] == "South"
