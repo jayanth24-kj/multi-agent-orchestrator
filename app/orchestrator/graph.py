@@ -5,7 +5,7 @@ from app.config import settings
 
 from langchain_core.messages import HumanMessage
 from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from app.orchestrator.state import AgentState
 
@@ -17,7 +17,6 @@ from app.llm.provider import (
 from app.orchestrator.nodes import (
     supervisor_node,
     sales_analyst_node,
-    region_analyst_node,
     sales_analysis_node,
     sales_analytics_node,
     sql_agent_node,
@@ -31,7 +30,7 @@ from app.orchestrator.nodes import (
 logger = logging.getLogger(__name__)
 
 
-CHECKPOINT_DB = settings.DATA_DIR / "checkpoints.sqlite"
+CHECKPOINT_DATABASE_URL = settings.CHECKPOINT_DATABASE_URL
 
 
 # --------------------------------------------------
@@ -42,7 +41,6 @@ workflow = StateGraph(AgentState)
 
 workflow.add_node("supervisor", supervisor_node)
 workflow.add_node("sales_analyst", sales_analyst_node)
-workflow.add_node("region_analyst", region_analyst_node)
 workflow.add_node("sales_analysis", sales_analysis_node)
 workflow.add_node("sales_analytics", sales_analytics_node)
 workflow.add_node("sql_agent", sql_agent_node)
@@ -68,7 +66,6 @@ workflow.add_conditional_edges(
     lambda state: state["next_agent"],
     {
         "sales_analyst": "sales_analyst",
-        "region_analyst": "region_analyst",
         "sales_analysis": "sales_analysis",
         "sales_analytics": "sales_analytics",
         "sql_agent": "sql_agent",
@@ -79,7 +76,6 @@ workflow.add_conditional_edges(
 )
 
 workflow.add_edge("sales_analyst", "response")
-workflow.add_edge("region_analyst", "response")
 workflow.add_edge("sales_analysis", "response")
 workflow.add_edge("sales_analytics", "response")
 workflow.add_edge("sql_agent", "response")
@@ -111,8 +107,14 @@ async def run_workflow(
 
     try:
 
-        async with AsyncSqliteSaver.from_conn_string(
-            str(CHECKPOINT_DB)
+        if not CHECKPOINT_DATABASE_URL:
+            raise RuntimeError(
+                "CHECKPOINT_DATABASE_URL is required for "
+                "conversation persistence."
+            )
+
+        async with AsyncPostgresSaver.from_conn_string(
+            settings.get_checkpoint_connection_string()
         ) as checkpointer:
 
             app_graph = workflow.compile(
@@ -129,7 +131,9 @@ async def run_workflow(
                     "tool_result": None,
                     "final_response": {},
                     "planned_tasks": None,
-                    "task_results": None
+                    "task_results": None,
+                    "clarification_required": False,
+                    "clarification_message": None
                 },
                 config={
                     "configurable": {

@@ -17,7 +17,8 @@ async def sales_summary(
     start_date: date | None = None,
     end_date: date | None = None,
     product: str | None = None,
-    region: str | None = None
+    customer_state: str | None = None,
+    warehouse_state: str | None = None
 ):
     try:
         if start_date and end_date and start_date > end_date:
@@ -30,7 +31,8 @@ async def sales_summary(
             start_date=start_date.isoformat() if start_date else None,
             end_date=end_date.isoformat() if end_date else None,
             product=product,
-            region=region
+            customer_state=customer_state,
+            warehouse_state=warehouse_state
         )
 
     except HTTPException:

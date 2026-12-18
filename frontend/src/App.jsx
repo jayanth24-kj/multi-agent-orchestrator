@@ -63,7 +63,7 @@ const COLORS = ["#9b7bff", "#28c9e8", "#19c99a", "#f4a261"];
 
 const QUICK_PROMPTS = [
   "Which product has the highest revenue?",
-  "Which region has the highest revenue?",
+  "Which customer state has the highest revenue?",
   "Show me the total sales revenue.",
   "What is the total quantity sold?",
 ];
@@ -82,8 +82,8 @@ const AGENTS = [
     color: "cyan",
   },
   {
-    name: "Region Analyst",
-    description: "Geographical sales analysis",
+    name: "Geography Analyst",
+    description: "Customer-state and warehouse-state sales analysis",
     icon: Activity,
     color: "cyan",
   },
@@ -156,13 +156,8 @@ const normalizeAnalytics = (raw) => {
     data.revenue_by_product ??
     [];
 
-  const regions =
-    data.region_performance ??
-    data.regions ??
-    data.region_breakdown ??
-    data.region_revenue ??
-    data.revenue_by_region ??
-    [];
+  const customerStates = data.customer_state_performance ?? [];
+  const warehouseStates = data.warehouse_state_performance ?? [];
 
   const monthly =
     data.monthly_performance ??
@@ -248,17 +243,20 @@ const normalizeAnalytics = (raw) => {
           ),
         }))
       : [],
-    regions: Array.isArray(regions)
-      ? regions.map((item) => ({
-          name: firstValue(item, ["region", "name", "label"], "Unknown"),
-          revenue: Number(
-            firstValue(item, [
-              "revenue",
-              "total_revenue",
-              "total_sales",
-              "value",
-            ])
-          ),
+    customerStates: Array.isArray(customerStates)
+      ? customerStates.map((item) => ({
+          name: firstValue(item, ["state", "customer_state", "name", "label"], "Unknown"),
+          revenue: Number(firstValue(item, ["revenue", "total_revenue", "total_sales", "value"])),
+          units: Number(firstValue(item, ["units_sold", "total_units", "units", "quantity"])),
+          transactions: Number(firstValue(item, ["transactions", "total_transactions", "transaction_count"])),
+        }))
+      : [],
+    warehouseStates: Array.isArray(warehouseStates)
+      ? warehouseStates.map((item) => ({
+          name: firstValue(item, ["state", "warehouse_state", "name", "label"], "Unknown"),
+          revenue: Number(firstValue(item, ["revenue", "total_revenue", "total_sales", "value"])),
+          units: Number(firstValue(item, ["units_sold", "total_units", "units", "quantity"])),
+          transactions: Number(firstValue(item, ["transactions", "total_transactions", "transaction_count"])),
         }))
       : [],
     monthly: Array.isArray(monthly)
@@ -359,7 +357,7 @@ function Panel({ children, className = "", ...props }) {
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.35 }}
-      className={`rounded-2xl border border-white/[0.07] bg-[#101525]/90 shadow-[0_12px_50px_rgba(0,0,0,0.12)] ${className}`}
+      className={`rounded-2xl border border-violet-200/[0.09] bg-[#12111f]/95 shadow-[0_16px_48px_rgba(3,2,12,0.22)] transition-colors duration-300 ${className}`}
       {...props}
     >
       {children}
@@ -598,18 +596,20 @@ function MetricCard({
   loading,
 }) {
   return (
-    <Panel className="group relative overflow-hidden p-5 transition duration-300 hover:-translate-y-1 hover:border-violet-400/20">
+    <Panel className="group relative overflow-hidden p-5 transition duration-300 hover:-translate-y-0.5 hover:border-violet-300/20 hover:bg-[#171426]">
       <div
-        className={`pointer-events-none absolute -right-8 -top-8 h-28 w-28 rounded-full blur-3xl opacity-[0.09] ${accent}`}
+        className={`pointer-events-none absolute -right-10 -top-10 h-32 w-32 rounded-full blur-[55px] opacity-[0.12] ${accent}`}
       />
 
       <div className="relative flex items-start justify-between">
-        <div>
-          <p className="text-sm text-slate-400">{label}</p>
+        <div className="min-w-0">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.13em] text-slate-400">
+            {label}
+          </p>
 
-          <div className="mt-4 text-[27px] font-bold tracking-tight text-white">
+          <div className="mt-4 text-[27px] font-semibold leading-none tracking-tight text-white">
             {loading ? (
-              <span className="inline-block h-8 w-24 animate-pulse rounded bg-white/10" />
+              <span className="inline-block h-8 w-24 animate-pulse rounded-md bg-white/[0.08]" />
             ) : (
               value
             )}
@@ -617,16 +617,15 @@ function MetricCard({
         </div>
 
         <div
-          className={`grid h-11 w-11 place-items-center rounded-xl ${accent} bg-opacity-10`}
+          className={`grid h-11 w-11 shrink-0 place-items-center rounded-xl border border-white/[0.06] ${accent} bg-opacity-10`}
         >
-          <Icon size={21} />
+          <Icon size={20} strokeWidth={1.8} />
         </div>
       </div>
 
-      <div className="relative mt-4 flex items-center gap-1.5 text-xs text-slate-500">
-        <ArrowUpRight size={15} className="text-emerald-400" />
-        <span className="text-emerald-400">{change}</span>
-        <span>from available sales data</span>
+      <div className="relative mt-5 flex items-center gap-2 border-t border-white/[0.06] pt-3 text-[11px] text-slate-500">
+        <span className="h-1.5 w-1.5 rounded-full bg-violet-300/80" />
+        <span>{change}</span>
       </div>
     </Panel>
   );
@@ -723,36 +722,37 @@ function AgentArchitecture({ onNavigate, compact = false }) {
 function OverviewPage({ analytics, loading, onNavigate }) {
   const productData = analytics.products;
   const monthlyData = analytics.monthly;
+  const topProducts = [...productData]
+    .sort((a, b) => b.revenue - a.revenue)
+    .slice(0, 5);
 
   return (
     <div className="space-y-7">
-      <div className="relative overflow-hidden rounded-3xl border border-violet-400/15 bg-gradient-to-r from-[#251c49] via-[#171b38] to-[#111c32] p-7 md:p-10">
-        <div className="pointer-events-none absolute -right-20 -top-32 h-80 w-80 rounded-full bg-violet-500/15 blur-[90px]" />
-        <div className="pointer-events-none absolute right-40 top-20 h-52 w-52 rounded-full bg-cyan-400/10 blur-[90px]" />
+      <div className="relative isolate overflow-hidden rounded-3xl border border-violet-300/[0.13] bg-[#100e1c] p-7 shadow-[0_24px_70px_rgba(4,2,15,0.28)] md:p-10">
+        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_78%_48%,rgba(109,72,190,0.17),transparent_42%),linear-gradient(115deg,rgba(43,29,75,0.42),transparent_58%)]" />
+        <div className="pointer-events-none absolute inset-y-0 left-0 w-[3px] bg-gradient-to-b from-violet-300/70 via-violet-500/35 to-transparent" />
 
-        <div className="relative max-w-2xl">
-          <div className="mb-5 inline-flex items-center gap-2 rounded-full border border-violet-300/20 bg-violet-300/[0.08] px-3 py-1.5 text-[10px] font-semibold tracking-[0.12em] text-violet-200">
-            <Sparkles size={13} />
+        <div className="relative z-10 max-w-2xl">
+          <div className="mb-6 inline-flex items-center gap-2.5 text-[10px] font-semibold tracking-[0.19em] text-violet-300">
+            <span className="h-1.5 w-1.5 rounded-full bg-violet-400 shadow-[0_0_10px_rgba(167,139,250,0.7)]" />
             INTELLIGENT SALES ORCHESTRATION
           </div>
 
-          <h2 className="text-3xl font-bold leading-tight tracking-tight text-white md:text-[38px]">
+          <h2 className="text-[32px] font-semibold leading-[1.15] tracking-[-0.045em] text-white md:text-[43px]">
             Your data.{" "}
-            <span className="bg-gradient-to-r from-violet-300 to-cyan-300 bg-clip-text text-transparent">
-              Multiple agents.
-            </span>
+            <span className="text-violet-300">Multiple agents.</span>
             <br />
             One intelligent workspace.
           </h2>
 
-          <p className="mt-4 max-w-xl text-sm leading-7 text-slate-400 md:text-base">
-            Explore sales insights, execute natural language queries and
-            monitor your AI agents from one unified workspace.
+          <p className="mt-5 max-w-xl text-sm leading-7 text-slate-400 md:text-[15px]">
+            Explore sales insights, run natural language queries and
+            understand what your AI agents are doing ? all in one place.
           </p>
 
           <button
             onClick={() => onNavigate("workspace")}
-            className="mt-6 inline-flex items-center gap-3 rounded-xl bg-gradient-to-r from-violet-600 to-purple-500 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-950/40 transition hover:-translate-y-0.5 hover:shadow-violet-500/20"
+            className="mt-7 inline-flex items-center gap-3 rounded-lg border border-violet-300/20 bg-violet-500/[0.16] px-5 py-3 text-sm font-semibold text-violet-100 transition duration-200 hover:border-violet-300/40 hover:bg-violet-500/25"
           >
             <MessageSquare size={17} />
             Open AI Workspace
@@ -760,10 +760,15 @@ function OverviewPage({ analytics, loading, onNavigate }) {
           </button>
         </div>
 
-        <div className="absolute bottom-8 right-12 hidden h-40 w-40 items-center justify-center rounded-full border border-violet-300/[0.08] md:flex">
-          <div className="flex h-28 w-28 items-center justify-center rounded-full border border-violet-300/10 bg-violet-400/[0.04]">
-            <Bot size={52} className="text-violet-300/70" />
+        <div className="pointer-events-none absolute -right-12 top-1/2 hidden h-72 w-72 -translate-y-1/2 items-center justify-center md:flex">
+          <div className="absolute h-64 w-64 rounded-full border border-violet-300/[0.09]" />
+          <div className="absolute h-48 w-48 rounded-full border border-violet-300/[0.12]" />
+          <div className="absolute h-32 w-32 rounded-full border border-violet-300/[0.16]" />
+          <div className="flex h-20 w-20 items-center justify-center rounded-2xl border border-violet-200/20 bg-[#211936]/90 shadow-[0_0_55px_rgba(124,83,190,0.2)]">
+            <Bot size={38} strokeWidth={1.35} className="text-violet-200" />
           </div>
+          <span className="absolute right-[5.3rem] top-12 h-2 w-2 rounded-full bg-violet-300/80" />
+          <span className="absolute bottom-14 left-12 h-1.5 w-1.5 rounded-full bg-violet-200/70" />
         </div>
       </div>
 
@@ -773,16 +778,16 @@ function OverviewPage({ analytics, loading, onNavigate }) {
           value={compactMoney(analytics.revenue)}
           change="Live data"
           icon={BarChart3}
-          accent="text-violet-300 bg-violet-400"
+          accent="text-violet-200 bg-violet-400"
           loading={loading}
         />
 
         <MetricCard
-          label="Transactions"
+          label="Orders"
           value={analytics.transactions.toLocaleString("en-IN")}
           change="Live data"
           icon={Database}
-          accent="text-cyan-300 bg-cyan-400"
+          accent="text-purple-300 bg-purple-400"
           loading={loading}
         />
 
@@ -791,16 +796,16 @@ function OverviewPage({ analytics, loading, onNavigate }) {
           value={analytics.units.toLocaleString("en-IN")}
           change="Live data"
           icon={Activity}
-          accent="text-emerald-300 bg-emerald-400"
+          accent="text-fuchsia-300 bg-fuchsia-400"
           loading={loading}
         />
 
         <MetricCard
-          label="Avg. Transaction Value"
+          label="Avg. Order Value"
           value={compactMoney(analytics.average)}
           change="Live data"
           icon={Zap}
-          accent="text-orange-300 bg-orange-400"
+          accent="text-indigo-300 bg-indigo-400"
           loading={loading}
         />
       </div>
@@ -845,10 +850,12 @@ function OverviewPage({ analytics, loading, onNavigate }) {
                   <CartesianGrid stroke="#ffffff0b" vertical={false} />
                   <XAxis
                     dataKey="month"
-                    stroke="#64748b"
+                    stroke="#94a3b8"
                     tickLine={false}
                     axisLine={false}
                     fontSize={11}
+                    interval={5}
+                    minTickGap={24}
                   />
                   <YAxis
                     stroke="#64748b"
@@ -882,9 +889,9 @@ function OverviewPage({ analytics, loading, onNavigate }) {
 
           {productData.length ? (
             <div className="space-y-6">
-              {productData.map((product, index) => {
+              {topProducts.map((product, index) => {
                 const max = Math.max(
-                  ...productData.map((item) => item.revenue),
+                  ...topProducts.map((item) => item.revenue),
                   1
                 );
 
@@ -918,7 +925,9 @@ function OverviewPage({ analytics, loading, onNavigate }) {
               })}
 
               <div className="flex justify-between border-t border-white/[0.07] pt-4 text-xs text-slate-500">
-                <span>{productData.length} products</span>
+                <span>{productData.length > topProducts.length
+                  ? `Top ${topProducts.length} of ${productData.length} products`
+                  : `${productData.length} products`}</span>
                 <span>{analytics.units} units sold</span>
               </div>
             </div>
@@ -1235,38 +1244,8 @@ function AssistantResponse({ item }) {
   const sql = metadata.generated_sql;
   const firstRow = rows[0];
 
-  // Regional breakdown detection
-  const isRegionalBreakdown =
-    agent === "region_analyst" &&
-    rows.length > 0 &&
-    rows.every(
-      (row) =>
-        row &&
-        typeof row === "object" &&
-        ("total_units" in row || "units_sold" in row) &&
-        ("total_revenue" in row || "revenue" in row)
-    );
-
-  // Calculate totals across all regions
-  const totalUnits = isRegionalBreakdown
-    ? rows.reduce(
-        (sum, row) =>
-          sum + Number(row.total_units ?? row.units_sold ?? 0),
-        0
-      )
-    : 0;
-
-  const totalRevenue = isRegionalBreakdown
-    ? rows.reduce(
-        (sum, row) =>
-          sum + Number(row.total_revenue ?? row.revenue ?? 0),
-        0
-      )
-    : 0;
-
   // Monthly breakdown detection and aggregate totals
   const isMonthlyBreakdown =
-    !isRegionalBreakdown &&
     rows.length > 0 &&
     rows.every(
       (row) =>
@@ -1336,7 +1315,6 @@ const hasStructuredSections = responseSections.length > 0;
 
 
   const revenueEntry =
-    !isRegionalBreakdown &&
     !isMonthlyBreakdown &&
     firstRow &&
     Object.entries(firstRow).find(
@@ -1495,28 +1473,7 @@ const hasStructuredSections = responseSections.length > 0;
     {item.content}
   </p>
 )}
-
-        {isRegionalBreakdown ? (
-          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="rounded-xl border border-violet-400/15 bg-gradient-to-br from-violet-500/[0.10] to-cyan-500/[0.04] p-4">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
-                Total Units Sold
-              </p>
-              <p className="mt-2 text-2xl font-bold tracking-tight text-white">
-                {displayCell(totalUnits)}
-              </p>
-            </div>
-
-            <div className="rounded-xl border border-violet-400/15 bg-gradient-to-br from-violet-500/[0.10] to-cyan-500/[0.04] p-4">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
-                Total Revenue
-              </p>
-              <p className="mt-2 text-2xl font-bold tracking-tight text-white">
-                {money(totalRevenue)}
-              </p>
-            </div>
-          </div>
-        ) : isMonthlyBreakdown ? (
+        {isMonthlyBreakdown ? (
           <MonthlyAnalyticsReport
             rows={rows}
             totalRevenue={monthlyTotalRevenue}
@@ -1706,7 +1663,7 @@ function ChatPage({ initialPrompt, onPromptConsumed }) {
         </h2>
 
         <p className="mx-auto mt-3 max-w-xl text-sm leading-6 text-slate-500">
-          Ask questions about sales, products and regions. Your multi-agent
+          Ask questions about sales, products, customer states and warehouse states. Your multi-agent
           system will coordinate the analysis.
         </p>
       </div>
@@ -1871,9 +1828,12 @@ function AnalyticsPage({
     null
   );
 
-  const totalMonthlyTransactions = analytics.monthly.reduce(
-    (total, month) => total + month.transactions,
-    0
+  const topProduct = analytics.products.reduce(
+    (best, product) =>
+      !best || Number(product.revenue) > Number(best.revenue)
+        ? product
+        : best,
+    null
   );
 
   return (
@@ -1902,7 +1862,7 @@ function AnalyticsPage({
               Analytics Filters
             </h3>
             <p className="mt-1 text-xs text-slate-500">
-              Filter sales data by date, product and region.
+              Filter sales by date, product, customer state and warehouse state.
             </p>
           </div>
 
@@ -1916,7 +1876,7 @@ function AnalyticsPage({
           </button>
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
           <div>
             <label className="mb-2 block text-xs text-slate-400">
               Date Range
@@ -1955,33 +1915,48 @@ function AnalyticsPage({
               className="w-full rounded-xl border border-white/10 bg-[#171d30] px-3 py-3 text-sm text-white outline-none focus:border-violet-400/50"
             >
               <option value="">All Products</option>
-              <option value="Laptop">Laptop</option>
-              <option value="Mobile">Mobile</option>
-              <option value="Tablet">Tablet</option>
+              {analytics.products.map((product) => (
+                <option key={product.name} value={product.name}>
+                  {product.name}
+                </option>
+              ))}
             </select>
           </div>
 
           <div>
             <label className="mb-2 block text-xs text-slate-400">
-              Region
+              Customer State
             </label>
-
-            <select
-              value={filters.region}
+            <input
+              type="text"
+              value={filters.customerState}
               onChange={(event) =>
                 setFilters((previous) => ({
                   ...previous,
-                  region: event.target.value,
+                  customerState: event.target.value,
                 }))
               }
+              placeholder="All customer states"
               className="w-full rounded-xl border border-white/10 bg-[#171d30] px-3 py-3 text-sm text-white outline-none focus:border-violet-400/50"
-            >
-              <option value="">All Regions</option>
-              <option value="North">North</option>
-              <option value="South">South</option>
-              <option value="East">East</option>
-              <option value="West">West</option>
-            </select>
+            />
+          </div>
+
+          <div>
+            <label className="mb-2 block text-xs text-slate-400">
+              Warehouse State
+            </label>
+            <input
+              type="text"
+              value={filters.warehouseState}
+              onChange={(event) =>
+                setFilters((previous) => ({
+                  ...previous,
+                  warehouseState: event.target.value,
+                }))
+              }
+              placeholder="All warehouse states"
+              className="w-full rounded-xl border border-white/10 bg-[#171d30] px-3 py-3 text-sm text-white outline-none focus:border-violet-400/50"
+            />
           </div>
 
           <div className="flex items-end">
@@ -2027,51 +2002,58 @@ function AnalyticsPage({
         />
       </div>
 
-      {/* MONTHLY INSIGHTS */}
-      {analytics.monthly.length > 0 && (
-        <div className="mb-5 grid gap-4 sm:grid-cols-3">
-          <MetricCard
-            label="Best Revenue Month"
-            value={bestRevenueMonth?.month || "—"}
-            change={
-              bestRevenueMonth
-                ? compactMoney(bestRevenueMonth.revenue)
-                : "No data"
-            }
-            icon={ArrowUpRight}
-            accent="text-violet-300 bg-violet-400"
-            loading={loading}
-          />
+      {/* BUSINESS INSIGHTS SUMMARY */}
+      {(bestRevenueMonth || bestUnitsMonth || topProduct) && (
+        <Panel className="mb-5 px-5 py-4">
+          <div className="mb-4">
+            <h3 className="text-sm font-semibold text-white">
+              Business Insights
+            </h3>
+            <p className="mt-1 text-xs text-slate-500">
+              Key performance highlights from the selected filters.
+            </p>
+          </div>
 
-          <MetricCard
-            label="Highest Units Sold"
-            value={bestUnitsMonth?.month || "—"}
-            change={
-              bestUnitsMonth
-                ? `${bestUnitsMonth.units.toLocaleString("en-IN")} units`
-                : "No data"
-            }
-            icon={Activity}
-            accent="text-cyan-300 bg-cyan-400"
-            loading={loading}
-          />
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="border-l-2 border-violet-400 pl-3">
+              <p className="text-xs text-slate-500">Peak Revenue Month</p>
+              <p className="mt-1 text-sm font-semibold text-white">
+                {bestRevenueMonth?.month || "—"}
+              </p>
+              <p className="mt-1 text-xs font-medium text-violet-300">
+                {bestRevenueMonth ? compactMoney(bestRevenueMonth.revenue) : "No data"}
+              </p>
+            </div>
 
-          <MetricCard
-            label="Monthly Transactions"
-            value={totalMonthlyTransactions.toLocaleString("en-IN")}
-            change={`${analytics.monthly.length} months available`}
-            icon={Database}
-            accent="text-emerald-300 bg-emerald-400"
-            loading={loading}
-          />
-        </div>
+            <div className="border-l-2 border-cyan-400 pl-3">
+              <p className="text-xs text-slate-500">Peak Units Month</p>
+              <p className="mt-1 text-sm font-semibold text-white">
+                {bestUnitsMonth?.month || "—"}
+              </p>
+              <p className="mt-1 text-xs font-medium text-cyan-300">
+                {bestUnitsMonth
+                  ? `${Number(bestUnitsMonth.units).toLocaleString("en-IN")} units`
+                  : "No data"}
+              </p>
+            </div>
+
+            <div className="border-l-2 border-emerald-400 pl-3">
+              <p className="text-xs text-slate-500">Top Product</p>
+              <p className="mt-1 text-sm font-semibold text-white">
+                {topProduct?.name || "—"}
+              </p>
+              <p className="mt-1 text-xs font-medium text-emerald-300">
+                {topProduct ? compactMoney(topProduct.revenue) : "No data"}
+              </p>
+            </div>
+          </div>
+        </Panel>
       )}
-
         {/* BUSINESS INSIGHTS */}
         {analytics.insights?.length > 0 && (
           <Panel className="mb-5 p-6">
             <SectionHeading
-              title="Business Insights"
+              title="Analysis & Recommendations"
               subtitle="Data-driven observations and recommendations based on the selected filters."
             />
 
@@ -2084,7 +2066,7 @@ function AnalyticsPage({
                       ? "border-cyan-400/20 bg-cyan-400/[0.04]"
                       : insight.type === "product"
                         ? "border-violet-400/20 bg-violet-400/[0.04]"
-                        : insight.type === "region"
+                        : ["customer_state", "warehouse_state"].includes(insight.type)
                           ? "border-emerald-400/20 bg-emerald-400/[0.04]"
                           : "border-white/10 bg-white/[0.02]";
 
@@ -2158,10 +2140,12 @@ function AnalyticsPage({
 
                   <XAxis
                     dataKey="month"
-                    stroke="#64748b"
+                    stroke="#94a3b8"
                     tickLine={false}
                     axisLine={false}
                     fontSize={11}
+                    interval={5}
+                    minTickGap={24}
                   />
 
                   <YAxis
@@ -2206,10 +2190,12 @@ function AnalyticsPage({
 
                   <XAxis
                     dataKey="month"
-                    stroke="#64748b"
+                    stroke="#94a3b8"
                     tickLine={false}
                     axisLine={false}
                     fontSize={11}
+                    interval={5}
+                    minTickGap={24}
                   />
 
                   <YAxis
@@ -2253,11 +2239,13 @@ function AnalyticsPage({
             subtitle="Revenue comparison by product"
           />
 
-          <div className="h-[320px]">
+          <div className="h-[400px]">
             {analytics.products.length ? (
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
-                  data={analytics.products}
+                  data={[...analytics.products]
+                    .sort((a, b) => b.revenue - a.revenue)
+                    .slice(0, 10)}
                   layout="vertical"
                   margin={{ left: 10, right: 10 }}
                 >
@@ -2285,7 +2273,10 @@ function AnalyticsPage({
                   <Tooltip content={<ChartTooltip />} />
 
                   <Bar dataKey="revenue" radius={[0, 7, 7, 0]}>
-                    {analytics.products.map((item, index) => (
+                    {[...analytics.products]
+                      .sort((a, b) => b.revenue - a.revenue)
+                      .slice(0, 10)
+                      .map((item, index) => (
                       <Cell
                         key={item.name}
                         fill={COLORS[index % COLORS.length]}
@@ -2384,41 +2375,40 @@ function AnalyticsPage({
           )}
         </Panel>
 
-        {/* REGIONAL PERFORMANCE */}
+        {/* CUSTOMER-STATE PERFORMANCE */}
         <Panel className="p-6 xl:col-span-2">
           <SectionHeading
-            title="Regional Performance"
-            subtitle="Revenue by sales region"
+            title="Customer-State Performance"
+            subtitle="Revenue grouped by customer location"
           />
 
-          {analytics.regions.length ? (
+          {analytics.customerStates.length ? (
             <div className="grid gap-5 md:grid-cols-2">
               <div className="h-[250px]">
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
                     <Pie
-                      data={analytics.regions}
+                      data={analytics.customerStates}
                       dataKey="revenue"
                       nameKey="name"
                       innerRadius={60}
                       outerRadius={95}
                       paddingAngle={4}
                     >
-                      {analytics.regions.map((item, index) => (
+                      {analytics.customerStates.map((item, index) => (
                         <Cell
                           key={item.name}
                           fill={COLORS[index % COLORS.length]}
                         />
                       ))}
                     </Pie>
-
                     <Tooltip formatter={(value) => money(value)} />
                   </PieChart>
                 </ResponsiveContainer>
               </div>
 
               <div className="flex flex-col justify-center gap-4">
-                {analytics.regions.map((item, index) => (
+                {analytics.customerStates.map((item, index) => (
                   <div
                     key={item.name}
                     className="flex items-center justify-between gap-4 text-sm"
@@ -2426,13 +2416,10 @@ function AnalyticsPage({
                     <div className="flex items-center gap-3 text-slate-300">
                       <span
                         className="h-2.5 w-2.5 rounded-full"
-                        style={{
-                          background: COLORS[index % COLORS.length],
-                        }}
+                        style={{ background: COLORS[index % COLORS.length] }}
                       />
                       {item.name}
                     </div>
-
                     <span className="font-semibold text-white">
                       {money(item.revenue)}
                     </span>
@@ -2441,7 +2428,64 @@ function AnalyticsPage({
               </div>
             </div>
           ) : (
-            <EmptyChart message="No regional breakdown for the selected filters." />
+            <EmptyChart message="No customer-state breakdown for the selected filters." />
+          )}
+        </Panel>
+
+        {/* WAREHOUSE-STATE PERFORMANCE */}
+        <Panel className="p-6 xl:col-span-2">
+          <SectionHeading
+            title="Warehouse-State Performance"
+            subtitle="Revenue grouped by fulfilment warehouse location"
+          />
+
+          {analytics.warehouseStates.length ? (
+            <div className="grid gap-5 md:grid-cols-2">
+              <div className="h-[250px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={analytics.warehouseStates}
+                      dataKey="revenue"
+                      nameKey="name"
+                      innerRadius={60}
+                      outerRadius={95}
+                      paddingAngle={4}
+                    >
+                      {analytics.warehouseStates.map((item, index) => (
+                        <Cell
+                          key={item.name}
+                          fill={COLORS[index % COLORS.length]}
+                        />
+                      ))}
+                    </Pie>
+                    <Tooltip formatter={(value) => money(value)} />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+
+              <div className="flex flex-col justify-center gap-4">
+                {analytics.warehouseStates.map((item, index) => (
+                  <div
+                    key={item.name}
+                    className="flex items-center justify-between gap-4 text-sm"
+                  >
+                    <div className="flex items-center gap-3 text-slate-300">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full"
+                        style={{ background: COLORS[index % COLORS.length] }}
+                      />
+                      {item.name}
+                    </div>
+                    <span className="font-semibold text-white">
+                      {money(item.revenue)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <EmptyChart message="No warehouse-state breakdown for the selected filters." />
           )}
         </Panel>
       </div>
@@ -2674,7 +2718,8 @@ export default function App() {
     units: 0,
     average: 0,
     products: [],
-    regions: [],
+    customerStates: [],
+    warehouseStates: [],
     monthly: [],
   });
 
@@ -2684,15 +2729,17 @@ export default function App() {
   // Selected filter values shown in the controls.
   const [analyticsFilters, setAnalyticsFilters] = useState({
     range: "all",
-    product: "",
-    region: "",
+  product: "",
+  customerState: "",
+  warehouseState: "",
   });
 
   // Only applied filters trigger an API request.
   const [appliedAnalyticsFilters, setAppliedAnalyticsFilters] = useState({
     range: "all",
-    product: "",
-    region: "",
+  product: "",
+  customerState: "",
+  warehouseState: "",
   });
 
   // Fetch analytics whenever the applied filters change.
@@ -2713,8 +2760,11 @@ export default function App() {
           ...(appliedAnalyticsFilters.product
             ? { product: appliedAnalyticsFilters.product }
             : {}),
-          ...(appliedAnalyticsFilters.region
-            ? { region: appliedAnalyticsFilters.region }
+          ...(appliedAnalyticsFilters.customerState
+            ? { customer_state: appliedAnalyticsFilters.customerState }
+            : {}),
+          ...(appliedAnalyticsFilters.warehouseState
+            ? { warehouse_state: appliedAnalyticsFilters.warehouseState }
             : {}),
         };
 
@@ -2790,8 +2840,9 @@ export default function App() {
             onReset={() => {
               const defaults = {
                 range: "all",
-                product: "",
-                region: "",
+  product: "",
+  customerState: "",
+  warehouseState: "",
               };
 
               setAnalyticsFilters(defaults);

@@ -1,0 +1,110 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: orchestrai-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: orchestrai_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: orchestrai_business
+      ORCHESTRAI_APP_PASSWORD: ${ORCHESTRAI_APP_PASSWORD:?ORCHESTRAI_APP_PASSWORD must be set}
+      ORCHESTRAI_CHECKPOINT_PASSWORD: ${ORCHESTRAI_CHECKPOINT_PASSWORD:?ORCHESTRAI_CHECKPOINT_PASSWORD must be set}
+      ORCHESTRAI_CHECKPOINT_MIGRATOR_PASSWORD: ${ORCHESTRAI_CHECKPOINT_MIGRATOR_PASSWORD:?ORCHESTRAI_CHECKPOINT_MIGRATOR_PASSWORD must be set}
+      ORCHESTRAI_READONLY_PASSWORD: ${ORCHESTRAI_READONLY_PASSWORD:?ORCHESTRAI_READONLY_PASSWORD must be set}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - orchestrai_postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"'
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    shm_size: 128mb
+
+
+  backend:
+    image: orchestrai-backend:local
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    container_name: orchestrai-backend
+    restart: unless-stopped
+    environment:
+      APP_ENV: development
+      LOG_LEVEL: INFO
+
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      NVIDIA_MODEL: nvidia/nemotron-3.5-super-vl-120b-a12b
+      NVIDIA_REASONING_EFFORT: high
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+
+      ORCHESTRAI_APP_DB_HOST: postgres
+      ORCHESTRAI_APP_DB_PORT: 5432
+      ORCHESTRAI_APP_DB_NAME: orchestrai_business
+      ORCHESTRAI_APP_DB_USER: orchestrai_app
+      ORCHESTRAI_APP_DB_PASSWORD: ${ORCHESTRAI_APP_PASSWORD:?ORCHESTRAI_APP_PASSWORD must be set}
+
+      ORCHESTRAI_CHECKPOINT_DB_HOST: postgres
+      ORCHESTRAI_CHECKPOINT_DB_PORT: 5432
+      ORCHESTRAI_CHECKPOINT_DB_NAME: orchestrai_checkpoints
+      ORCHESTRAI_CHECKPOINT_DB_USER: orchestrai_checkpoint
+      ORCHESTRAI_CHECKPOINT_DB_PASSWORD: ${ORCHESTRAI_CHECKPOINT_PASSWORD:?ORCHESTRAI_CHECKPOINT_PASSWORD must be set}
+
+      ORCHESTRAI_READONLY_DB_HOST: postgres
+      ORCHESTRAI_READONLY_DB_PORT: 5432
+      ORCHESTRAI_READONLY_DB_NAME: orchestrai_business
+      ORCHESTRAI_READONLY_DB_USER: orchestrai_readonly
+      ORCHESTRAI_READONLY_DB_PASSWORD: ${ORCHESTRAI_READONLY_PASSWORD:?ORCHESTRAI_READONLY_PASSWORD must be set}
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    ports:
+      - "127.0.0.1:8000:8000"
+
+
+  frontend:
+    image: orchestrai-frontend:local
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: orchestrai-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_started
+    ports:
+      - "127.0.0.1:3000:80"
+  checkpoint-init:
+    image: orchestrai-backend:local
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    profiles:
+      - checkpoint-init
+    restart: "no"
+    command:
+      - python
+      - -m
+      - app.database.init_checkpoints
+    environment:
+      ORCHESTRAI_CHECKPOINT_MIGRATION_DB_HOST: postgres
+      ORCHESTRAI_CHECKPOINT_MIGRATION_DB_PORT: 5432
+      ORCHESTRAI_CHECKPOINT_MIGRATION_DB_NAME: orchestrai_checkpoints
+      ORCHESTRAI_CHECKPOINT_MIGRATION_DB_USER: orchestrai_checkpoint_migrator
+      ORCHESTRAI_CHECKPOINT_MIGRATION_DB_PASSWORD: ${ORCHESTRAI_CHECKPOINT_MIGRATOR_PASSWORD:?ORCHESTRAI_CHECKPOINT_MIGRATOR_PASSWORD must be set}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+
+volumes:
+  orchestrai_postgres_data:
+    name: orchestrai_postgres_data

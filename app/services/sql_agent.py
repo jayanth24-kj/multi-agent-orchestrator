@@ -1,48 +1,21 @@
 
 import asyncio
-import json
 import logging
-import os
-import sys
+import time
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 
 from app.config import settings
-from app.utils.currency import format_currency_in_answer
+from app.utils.currency import format_currency_in_answer, format_indian_currency
 from app.llm.provider import generate_response
 from app.services.sql_query_service import generate_sql
+from app.tools.sql_tools import execute_business_query
 
 
 logger = logging.getLogger(__name__)
 
-MCP_INITIALIZATION_TIMEOUT_SECONDS = 15
-MCP_TOOL_TIMEOUT_SECONDS = 30
+SQL_EXECUTION_TIMEOUT_SECONDS = 30
 
 
-# --------------------------------------------------
-# MCP SERVER CONFIGURATION
-# --------------------------------------------------
-
-# Explicitly pass the main application's environment
-# to the MCP subprocess.
-
-mcp_environment = os.environ.copy()
-
-# Ensure both FastAPI and MCP use the same database directory.
-mcp_environment["DATA_DIR"] = str(settings.DATA_DIR)
-
-server_params = StdioServerParameters(
-    command=sys.executable,
-    args=["-m", "app.mcp_server.server"],
-    env=mcp_environment
-)
-
-logger.info(
-    "MCP server configured | Python=%s | DATA_DIR=%s",
-    sys.executable,
-    settings.DATA_DIR
-)
 
 
 # --------------------------------------------------
@@ -54,96 +27,105 @@ async def generate_natural_language_answer(
     query_results: list,
     chat_history: list[dict] | None = None
 ) -> dict:
+    """Generate a deterministic answer directly from authoritative SQL rows."""
 
-    history_text = json.dumps(
-        chat_history or [],
-        ensure_ascii=False
-    )
+    if not isinstance(query_results, list):
+        raise ValueError("SQL results must be a list")
 
-    results_text = json.dumps(
-        query_results,
-        ensure_ascii=False,
-        default=str
-    )
+    if not query_results:
+        return {
+            "answer": "No matching records were found for your question.",
+            "data": []
+        }
 
-    prompt = f"""
-You are a professional business data analyst.
+    if not all(isinstance(row, dict) for row in query_results):
+        raise ValueError("SQL results must contain dictionary records")
 
-Answer the user's question using ONLY the SQL results provided.
+    def format_value(key, value):
+        if value is None:
+            return "N/A"
 
-USER QUESTION:
-{user_question}
+        if isinstance(value, bool):
+            return str(value)
 
-CONVERSATION HISTORY:
-{history_text}
+        normalized_key = key.lower()
 
-SQL RESULTS:
-{results_text}
-
-INSTRUCTIONS:
-
-1. Answer the exact question asked.
-2. Explain the important findings in clear, natural language.
-3. Perform arithmetic calculations when required.
-4. For comparisons, calculate the exact difference.
-5. Include relevant figures from the SQL results.
-6. Never invent data or assume missing values.
-7. If the results are empty, clearly explain that no matching records were found.
-8. Keep the answer concise and useful.
-9. Preserve the actual values from the SQL results.
-10. All monetary amounts are in Indian Rupees (INR).
-11. Use the â‚¹ symbol for monetary amounts. Never use $ or USD.
-12. Use Indian number formatting for monetary amounts.
-
-Return ONLY one valid JSON object in this format:
-
-{{
-    "answer": "Your complete natural-language answer",
-    "data": []
-}}
-
-The data field must contain the SQL result records exactly as supplied.
-"""
-
-    response = await generate_response(
-        prompt,
-        system_instruction=(
-            "You are a reliable business analytics assistant. "
-            "Never fabricate database results. "
-            "All monetary amounts must use Indian Rupees (INR). "
-            "Return valid JSON only."
-        ),
-        json_mode=True,
-        agent_name="sql_agent_response"
-    )
-
-    try:
-        result = json.loads(response)
-
-    except json.JSONDecodeError as exc:
-        raise ValueError(
-            "SQL agent returned invalid answer JSON"
-        ) from exc
-
-    answer = result.get("answer")
-    data = result.get("data")
-
-    if not isinstance(answer, str) or not answer.strip():
-        raise ValueError(
-            "SQL agent did not generate a valid answer"
+        monetary_terms = (
+            "revenue", "sales", "amount", "price",
+            "cost", "line_total", "total_value"
         )
 
-    if not isinstance(data, list):
-        raise ValueError(
-            "SQL agent returned invalid data"
+        if any(term in normalized_key for term in monetary_terms):
+            try:
+                return format_indian_currency(value)
+            except (TypeError, ValueError):
+                return str(value)
+
+        if isinstance(value, (int, float)):
+            if float(value).is_integer():
+                return f"{int(value):,}"
+            return f"{value:,.2f}"
+
+        return str(value)
+
+    def readable_key(key):
+        return key.replace("_", " ")
+
+    label_candidates = (
+        "category", "product", "region", "name",
+        "department", "customer", "month", "year"
+    )
+
+    available_keys = query_results[0].keys()
+
+    label_key = next(
+        (key for key in label_candidates if key in available_keys),
+        None
+    )
+
+    lines = []
+
+    for index, row in enumerate(query_results, start=1):
+        label = (
+            str(row[label_key])
+            if label_key and row.get(label_key) is not None
+            else f"Record {index}"
         )
 
-    # Deterministically correct dollar-formatted amounts.
+        values = []
+
+        for key, value in row.items():
+            if key == label_key:
+                continue
+
+            values.append(
+                f"{readable_key(key)}: {format_value(key, value)}"
+            )
+
+        if values:
+            lines.append(f"{label}: " + ", ".join(values))
+        else:
+            lines.append(label)
+
+    if len(query_results) == 1:
+        answer = lines[0]
+    else:
+        dimension = (
+            readable_key(label_key)
+            if label_key
+            else "records"
+        )
+
+        answer = (
+            f"Returned {len(query_results)} {dimension} records.\n"
+            + "\n".join(lines)
+        )
+
     answer = format_currency_in_answer(answer)
 
     return {
         "answer": answer,
-        "data": data
+        "data": query_results
     }
 
 
@@ -158,75 +140,67 @@ async def run_sql_agent(
 
     # STEP 1: Generate SQL
 
+    stage_started = time.perf_counter()
+
     sql_query = await generate_sql(
         user_question,
         chat_history
     )
 
-    # STEP 2: Execute SQL through MCP
+    logger.info(
+        "SQL generation completed | duration=%.3fs",
+        time.perf_counter() - stage_started
+    )
+
+    # STEP 2: Execute SQL directly through the read-only database tool
 
     try:
+        stage_started = time.perf_counter()
 
-        async with stdio_client(server_params) as (read, write):
+        result = await asyncio.wait_for(
+            asyncio.to_thread(execute_business_query, sql_query),
+            timeout=SQL_EXECUTION_TIMEOUT_SECONDS
+        )
 
-            async with ClientSession(read, write) as session:
+        logger.info(
+            "Database tool execution completed | duration=%.3fs",
+            time.perf_counter() - stage_started
+        )
 
-                await asyncio.wait_for(session.initialize(), timeout=MCP_INITIALIZATION_TIMEOUT_SECONDS)
+        if (
+            not isinstance(result, dict)
+            or result.get("status") != "ok"
+            or not isinstance(result.get("rows"), list)
+        ):
+            raise ValueError("Invalid database tool response.")
 
-                result = await asyncio.wait_for(
-                    session.call_tool(
-                        "execute_sales_query",
-                        arguments={
-                            "query": sql_query
-                        }
-                    ),
-                    timeout=MCP_TOOL_TIMEOUT_SECONDS
-                )
+        query_results = result["rows"]
 
-                if result.isError:
-
-                    logger.error(
-                        "MCP tool execution returned an error | error_type=ToolExecutionError"
-                    )
-
-                    raise RuntimeError(
-                        "MCP SQL execution failed."
-                    ) from None
-
-                query_results = []
-
-                for item in result.content:
-
-                    if hasattr(item, "text"):
-
-                        parsed_result = json.loads(item.text)
-
-                        if isinstance(parsed_result, list):
-                            query_results.extend(parsed_result)
-
-                        else:
-                            query_results.append(parsed_result)
-
-                if not query_results:
-                    query_results = []
+        if not all(isinstance(row, dict) for row in query_results):
+            raise ValueError("Invalid database query records.")
 
     except Exception as exc:
-
         logger.error(
             "SQL execution failed | error_type=%s",
             type(exc).__name__
         )
-
         raise RuntimeError(
             "Unable to execute the generated SQL query."
         ) from None
 
     # STEP 3: Generate natural-language answer
 
+    stage_started = time.perf_counter()
+
     answer_result = await generate_natural_language_answer(
         user_question,
         query_results,
         chat_history
+    )
+
+    logger.info(
+        "Natural-language response completed | duration=%.3fs",
+        time.perf_counter() - stage_started
     )
 
     # STEP 4: Return structured response

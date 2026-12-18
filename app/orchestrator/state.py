@@ -12,3 +12,5 @@ class AgentState(TypedDict):
     final_response: Any
     planned_tasks: Optional[list[dict[str, Any]]]
     task_results: Optional[list[dict[str, Any]]]
+    clarification_required: Optional[bool]
+    clarification_message: Optional[str]

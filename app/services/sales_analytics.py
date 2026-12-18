@@ -1,22 +1,89 @@
+﻿from datetime import date, datetime
+from decimal import Decimal
 
-from app.database.db import get_connection
+from sqlalchemy import text
+
+from app.database.db import get_readonly_postgres_connection
+
+
+def _json_safe_rows(rows):
+    """Convert SQLAlchemy mapping rows into JSON-safe dictionaries."""
+    result = []
+
+    for row in rows:
+        item = {}
+
+        for key, value in row.items():
+            if isinstance(value, Decimal):
+                value = float(value)
+            elif isinstance(value, (date, datetime)):
+                value = value.isoformat()
+
+            item[key] = value
+
+        result.append(item)
+
+    return result
+
+
+def _build_filters(
+    start_date=None,
+    end_date=None,
+    product=None,
+    customer_state=None,
+    warehouse_state=None
+):
+    conditions = []
+    params = {}
+
+    if start_date:
+        conditions.append("o.order_date >= CAST(:start_date AS date)")
+        params["start_date"] = start_date
+
+    if end_date:
+        conditions.append(
+            "o.order_date < CAST(:end_date AS date) + INTERVAL '1 day'"
+        )
+        params["end_date"] = end_date
+
+    if product:
+        conditions.append("p.name = :product")
+        params["product"] = product
+
+    if customer_state:
+        conditions.append(
+            "LOWER(TRIM(c.state)) = LOWER(TRIM(:customer_state))"
+        )
+        params["customer_state"] = customer_state
+
+    if warehouse_state:
+        conditions.append(
+            "LOWER(TRIM(w.state)) = LOWER(TRIM(:warehouse_state))"
+        )
+        params["warehouse_state"] = warehouse_state
+
+    where_clause = (
+        "WHERE " + " AND ".join(conditions)
+        if conditions else ""
+    )
+
+    return where_clause, params
 
 
 def generate_sales_insights(
     overall,
     product_performance,
-    region_performance,
-    monthly_performance
+    customer_state_performance,
+    monthly_performance,
+    warehouse_state_performance=None
 ):
     insights = []
+
+    warehouse_state_performance = warehouse_state_performance or []
 
     total_revenue = overall["total_revenue"]
     total_units = overall["total_units_sold"]
     total_transactions = overall["total_transactions"]
-
-    # --------------------------------------------------
-    # 1. OVERALL PERFORMANCE
-    # --------------------------------------------------
 
     if total_transactions > 0:
         average_order_value = total_revenue / total_transactions
@@ -43,10 +110,6 @@ def generate_sales_insights(
             "value": round(units_per_transaction, 2)
         })
 
-    # --------------------------------------------------
-    # 2. PRODUCT PERFORMANCE
-    # --------------------------------------------------
-
     if product_performance:
         top_product = product_performance[0]
 
@@ -61,9 +124,8 @@ def generate_sales_insights(
             "value": top_product["product"]
         })
 
-        # Top product revenue contribution
         if total_revenue > 0:
-            product_contribution = (
+            contribution = (
                 top_product["revenue"] / total_revenue
             ) * 100
 
@@ -72,18 +134,17 @@ def generate_sales_insights(
                 "title": "Top Product Revenue Contribution",
                 "description": (
                     f"{top_product['product']} contributes "
-                    f"{product_contribution:.2f}% of total revenue."
+                    f"{contribution:.2f}% of total revenue."
                 ),
-                "value": round(product_contribution, 2)
+                "value": round(contribution, 2)
             })
 
-        # Lowest-performing product
-        lowest_product = min(
-            product_performance,
-            key=lambda item: item["revenue"]
-        )
-
         if len(product_performance) > 1:
+            lowest_product = min(
+                product_performance,
+                key=lambda item: item["revenue"]
+            )
+
             insights.append({
                 "type": "product",
                 "title": "Lowest Performing Product",
@@ -94,7 +155,6 @@ def generate_sales_insights(
                 "value": lowest_product["product"]
             })
 
-            # Actionable recommendation
             insights.append({
                 "type": "recommendation",
                 "title": "Product Performance Recommendation",
@@ -106,42 +166,31 @@ def generate_sales_insights(
                 "value": lowest_product["product"]
             })
 
-    # --------------------------------------------------
-    # 3. REGION PERFORMANCE
-    # --------------------------------------------------
-
-    if region_performance:
-        top_region = region_performance[0]
+    if customer_state_performance:
+        top_state = customer_state_performance[0]
 
         insights.append({
-            "type": "region",
-            "title": "Top Performing Region",
+            "type": "customer_state",
+            "title": "Top Customer State",
             "description": (
-                f"{top_region['region']} leads with "
-                f"₹{top_region['revenue']:,.2f} revenue."
+                f"{top_state['customer_state']} leads by customer "
+                f"state with ₹{top_state['revenue']:,.2f} revenue."
             ),
-            "value": top_region["region"]
+            "value": top_state["customer_state"]
         })
 
-        # Top region revenue contribution
-        if total_revenue > 0:
-            region_contribution = (
-                top_region["revenue"] / total_revenue
-            ) * 100
+    if warehouse_state_performance:
+        top_state = warehouse_state_performance[0]
 
-            insights.append({
-                "type": "region",
-                "title": "Top Region Revenue Contribution",
-                "description": (
-                    f"{top_region['region']} contributes "
-                    f"{region_contribution:.2f}% of total revenue."
-                ),
-                "value": round(region_contribution, 2)
-            })
-
-    # --------------------------------------------------
-    # 4. MONTHLY REVENUE COMPARISON
-    # --------------------------------------------------
+        insights.append({
+            "type": "warehouse_state",
+            "title": "Top Warehouse State",
+            "description": (
+                f"{top_state['warehouse_state']} leads by warehouse "
+                f"state with ₹{top_state['revenue']:,.2f} revenue."
+            ),
+            "value": top_state["warehouse_state"]
+        })
 
     if len(monthly_performance) >= 2:
         previous_month = monthly_performance[-2]
@@ -188,10 +237,6 @@ def generate_sales_insights(
                 "value": None
             })
 
-    # --------------------------------------------------
-    # 5. NO SALES DATA
-    # --------------------------------------------------
-
     if not insights:
         insights.append({
             "type": "overview",
@@ -209,125 +254,126 @@ def get_sales_summary(
     start_date=None,
     end_date=None,
     product=None,
-    region=None
+    customer_state=None,
+    warehouse_state=None
 ):
-    connection = get_connection()
-    cursor = connection.cursor()
+    where_clause, params = _build_filters(
+        start_date=start_date,
+        end_date=end_date,
+        product=product,
+        customer_state=customer_state,
+        warehouse_state=warehouse_state
+    )
 
-    try:
-        # Shared filters for all analytics queries.
-        conditions = []
-        params = []
+    from_clause = """
+        FROM public.order_items oi
+        JOIN public.orders o ON o.id = oi.order_id
+        JOIN public.products p ON p.id = oi.product_id
+        LEFT JOIN public.customers c ON c.id = o.customer_id
+        LEFT JOIN public.warehouses w ON w.id = o.warehouse_id
+    """
 
-        if start_date:
-            conditions.append("sale_date >= ?")
-            params.append(start_date)
-
-        if end_date:
-            conditions.append("sale_date <= ?")
-            params.append(end_date)
-
-        if product:
-            conditions.append("product = ?")
-            params.append(product)
-
-        if region:
-            conditions.append("region = ?")
-            params.append(region)
-
-        where_clause = (
-            "WHERE " + " AND ".join(conditions)
-            if conditions else ""
-        )
-
-        # 1. Overall sales performance
-        cursor.execute(
-            f"""
+    queries = {
+        "overall": f"""
             SELECT
-                COUNT(*) AS total_transactions,
-                COALESCE(SUM(quantity), 0) AS total_units_sold,
-                COALESCE(SUM(quantity * unit_price), 0) AS total_revenue
-            FROM sales
+                COUNT(DISTINCT o.id) AS total_transactions,
+                COALESCE(SUM(oi.quantity), 0) AS total_units_sold,
+                COALESCE(SUM(oi.line_total), 0) AS total_revenue
+            {from_clause}
             {where_clause}
-            """,
-            params
-        )
-
-        overall = dict(cursor.fetchone())
-
-        # 2. Product-wise performance
-        cursor.execute(
-            f"""
+        """,
+        "products": f"""
             SELECT
-                product,
-                SUM(quantity) AS units_sold,
-                SUM(quantity * unit_price) AS revenue
-            FROM sales
+                p.name AS product,
+                SUM(oi.quantity) AS units_sold,
+                SUM(oi.line_total) AS revenue
+            {from_clause}
             {where_clause}
-            GROUP BY product
-            ORDER BY revenue DESC
-            """,
-            params
-        )
-
-        product_performance = [
-            dict(row) for row in cursor.fetchall()
-        ]
-
-        # 3. Region-wise performance
-        cursor.execute(
-            f"""
+            GROUP BY p.id, p.name
+            ORDER BY revenue DESC, p.name ASC
+        """,
+        "customer_states": f"""
             SELECT
-                region,
-                SUM(quantity) AS units_sold,
-                SUM(quantity * unit_price) AS revenue
-            FROM sales
+                COALESCE(NULLIF(TRIM(c.state), ''), 'Unknown')
+                    AS customer_state,
+                SUM(oi.quantity) AS units_sold,
+                SUM(oi.line_total) AS revenue,
+                COUNT(DISTINCT o.id) AS total_transactions
+            {from_clause}
             {where_clause}
-            GROUP BY region
-            ORDER BY revenue DESC
-            """,
-            params
-        )
-
-        region_performance = [
-            dict(row) for row in cursor.fetchall()
-        ]
-
-        # 4. Monthly sales performance
-        cursor.execute(
-            f"""
+            GROUP BY COALESCE(NULLIF(TRIM(c.state), ''), 'Unknown')
+            ORDER BY revenue DESC, customer_state ASC
+        """,
+        "warehouse_states": f"""
             SELECT
-                strftime('%Y-%m', sale_date) AS month,
-                SUM(quantity) AS units_sold,
-                SUM(quantity * unit_price) AS revenue,
-                COUNT(*) AS total_transactions
-            FROM sales
+                COALESCE(NULLIF(TRIM(w.state), ''), 'Unknown')
+                    AS warehouse_state,
+                SUM(oi.quantity) AS units_sold,
+                SUM(oi.line_total) AS revenue,
+                COUNT(DISTINCT o.id) AS total_transactions
+            {from_clause}
             {where_clause}
-            GROUP BY strftime('%Y-%m', sale_date)
-            ORDER BY month ASC
-            """,
-            params
+            GROUP BY COALESCE(NULLIF(TRIM(w.state), ''), 'Unknown')
+            ORDER BY revenue DESC, warehouse_state ASC
+        """,
+        "monthly": f"""
+            SELECT
+                TO_CHAR(DATE_TRUNC('month', o.order_date), 'YYYY-MM')
+                    AS month,
+                SUM(oi.quantity) AS units_sold,
+                SUM(oi.line_total) AS revenue,
+                COUNT(DISTINCT o.id) AS total_transactions
+            {from_clause}
+            {where_clause}
+            GROUP BY DATE_TRUNC('month', o.order_date)
+            ORDER BY DATE_TRUNC('month', o.order_date) ASC
+        """
+    }
+
+    with get_readonly_postgres_connection() as connection:
+        overall_result = connection.execute(
+            text(queries["overall"]), params
+        ).mappings().one()
+
+        overall = _json_safe_rows([overall_result])[0]
+
+        product_performance = _json_safe_rows(
+            connection.execute(
+                text(queries["products"]), params
+            ).mappings().all()
         )
 
-        monthly_performance = [
-            dict(row) for row in cursor.fetchall()
-        ]
-
-        # 5. Generate insights using filtered analytics data
-        insights = generate_sales_insights(
-            overall,
-            product_performance,
-            region_performance,
-            monthly_performance
+        customer_state_performance = _json_safe_rows(
+            connection.execute(
+                text(queries["customer_states"]), params
+            ).mappings().all()
         )
 
-        return {
-            "overall": overall,
-            "product_performance": product_performance,
-            "region_performance": region_performance,
-            "monthly_performance": monthly_performance,
-            "insights": insights
-        }
+        warehouse_state_performance = _json_safe_rows(
+            connection.execute(
+                text(queries["warehouse_states"]), params
+            ).mappings().all()
+        )
 
-    finally:
-        connection.close()
+        monthly_performance = _json_safe_rows(
+            connection.execute(
+                text(queries["monthly"]), params
+            ).mappings().all()
+        )
+
+    insights = generate_sales_insights(
+        overall,
+        product_performance,
+        customer_state_performance,
+        monthly_performance,
+        warehouse_state_performance
+    )
+
+    return {
+        "overall": overall,
+        "product_performance": product_performance,
+        "customer_state_performance": customer_state_performance,
+        "warehouse_state_performance": warehouse_state_performance,
+        "monthly_performance": monthly_performance,
+        "insights": insights
+    }

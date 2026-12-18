@@ -110,6 +110,36 @@ def build_chat_history(messages, limit=6):
 # MCP TOOL CALL HELPER
 # --------------------------------------------------
 
+def _parse_mcp_tool_result(result, tool_name: str):
+    """Extract text or structured content from an MCP tool result."""
+    if getattr(result, "isError", False):
+        raise RuntimeError(f"MCP tool execution failed: {tool_name}")
+
+    parsed_results = []
+    for item in getattr(result, "content", None) or []:
+        item_text = getattr(item, "text", None)
+        if not isinstance(item_text, str):
+            continue
+
+        try:
+            parsed_results.append(json.loads(item_text))
+        except json.JSONDecodeError:
+            logger.info(
+                "MCP response is not JSON | tool=%s | text_length=%s",
+                tool_name,
+                len(item_text)
+            )
+            parsed_results.append(item_text)
+
+    if parsed_results:
+        return parsed_results[0] if len(parsed_results) == 1 else parsed_results
+
+    structured_content = getattr(result, "structuredContent", None)
+    if structured_content is not None:
+        return structured_content
+
+    raise RuntimeError(f"MCP tool returned an empty response: {tool_name}")
+
 async def call_mcp_tool(tool_name: str, arguments: dict | None = None):
     tool_start = time.perf_counter()
 
@@ -132,53 +162,7 @@ async def call_mcp_tool(tool_name: str, arguments: dict | None = None):
                     timeout=MCP_TOOL_TIMEOUT_SECONDS
                 )
 
-                if result.isError:
-                    raise RuntimeError(
-                        f"MCP tool execution failed: {tool_name}"
-                    )
-
-                structured_content = getattr(
-                    result,
-                    "structuredContent",
-                    None
-                )
-
-                content_items = result.content or []
-
-
-                parsed_results = []
-
-                for item in content_items:
-
-                    item_text = getattr(item, "text", None)
-
-
-                    if hasattr(item, "text"):
-
-                        try:
-                            parsed_value = json.loads(item.text)
-
-
-                            parsed_results.append(parsed_value)
-
-                        except json.JSONDecodeError:
-                            logger.info(
-                                "MCP response is not JSON | tool=%s | text_length=%s",
-                                tool_name,
-                                len(item.text)
-                            )
-
-                            parsed_results.append(item.text)
-
-                if not parsed_results:
-                    raise RuntimeError(
-                        f"MCP tool returned an empty response: {tool_name}"
-                    )
-
-                if len(parsed_results) == 1:
-                    tool_result = parsed_results[0]
-                else:
-                    tool_result = parsed_results
+                tool_result = _parse_mcp_tool_result(result, tool_name)
 
 
                 duration = time.perf_counter() - tool_start
@@ -306,7 +290,7 @@ STRICT RULES:
 - Never confuse total units sold with revenue or transaction counts.
 - For monthly-only analysis, use monthly_performance exclusively.
 - Do not introduce product or regional findings in monthly-only analysis.
-- Use â‚¹ or INR when describing revenue.
+- Use ₹ or INR when describing revenue.
 
 Return a JSON object with this structure:
 
@@ -329,35 +313,42 @@ Use only the supplied data.
 Return valid JSON.
 """
 
-    try:
-
-        response = await generate_response(
-            prompt=prompt,
-            system_instruction=system_instruction,
-            json_mode=True,
-            agent_name="sales_analytics"
+    if monthly_only:
+        logger.info(
+            "Skipping LLM explanation for monthly-only analytics; "
+            "using deterministic SQL-derived findings."
         )
-
-        business_analysis = parse_json_response(response)
-
-    except Exception as exc:
-
-        logger.error(
-            "Sales analytics LLM analysis failed | error_type=%s",
-            type(exc).__name__
-        )
-
         business_analysis = {
-            "executive_summary": (
-                "Numerical sales analytics were generated "
-                "successfully, but the AI explanation "
-                "is temporarily unavailable."
-            ),
+            "executive_summary": "",
             "key_findings": [],
             "risks": [],
             "recommendations": []
         }
+    else:
+        try:
+            response = await generate_response(
+                prompt=prompt,
+                system_instruction=system_instruction,
+                json_mode=True,
+                agent_name="sales_analytics"
+            )
+            business_analysis = parse_json_response(response)
 
+        except Exception as exc:
+            logger.error(
+                "Sales analytics LLM analysis failed | error_type=%s",
+                type(exc).__name__
+            )
+            business_analysis = {
+                "executive_summary": (
+                    "Numerical sales analytics were generated "
+                    "successfully, but the AI explanation "
+                    "is temporarily unavailable."
+                ),
+                "key_findings": [],
+                "risks": [],
+                "recommendations": []
+            }
     # --------------------------------------------------
     # DETERMINISTIC EXECUTIVE SUMMARY
     # --------------------------------------------------
@@ -703,7 +694,18 @@ async def supervisor_node(state: AgentState):
         for reference in ambiguous_references
     )
 
-    if not has_history and has_ambiguous_reference:
+    has_self_contained_product_revenue_reference = bool(
+        re.search(
+            r"\bwhich product\b.*\b(?:highest|lowest)\b.*\brevenue\b.*\bits revenue\b",
+            query
+        )
+    )
+
+    if (
+        not has_history
+        and has_ambiguous_reference
+        and not has_self_contained_product_revenue_reference
+    ):
 
         logger.warning(
             "Supervisor requires clarification | reason=ambiguous_reference_without_history"
@@ -715,6 +717,78 @@ async def supervisor_node(state: AgentState):
         }
 
     # --------------------------------------------------
+    # 7. GEOGRAPHY DIMENSION ROUTING
+    # --------------------------------------------------
+
+    customer_state_requested = bool(
+        re.search(
+            r"\b(?:customer|customers|customer's|customers')\s+states?\b"
+            r"|\bcustomer[- ]state\b",
+            query
+        )
+    )
+
+    warehouse_state_requested = bool(
+        re.search(
+            r"\bwarehouse\s+states?\b"
+            r"|\bwarehouse[- ]state\b",
+            query
+        )
+    )
+
+    if customer_state_requested:
+        return route_to(
+            "sql_agent",
+            "Customer-state sales dimension explicitly requested."
+        )
+
+    if warehouse_state_requested:
+        return route_to(
+            "sql_agent",
+            "Warehouse-state sales dimension explicitly requested."
+        )
+
+    indian_state_pattern = (
+        r"\b(?:andhra pradesh|arunachal pradesh|assam|bihar|"
+        r"chhattisgarh|goa|gujarat|haryana|himachal pradesh|"
+        r"jharkhand|karnataka|kerala|madhya pradesh|maharashtra|"
+        r"manipur|meghalaya|mizoram|nagaland|odisha|punjab|"
+        r"rajasthan|sikkim|tamil nadu|telangana|tripura|"
+        r"uttar pradesh|uttarakhand|west bengal|delhi|"
+        r"jammu and kashmir)\b"
+    )
+
+    ambiguous_geography_requested = bool(
+        re.search(
+            r"\b(?:region|regional|regions|state|states|province|provinces)\b",
+            query
+        )
+        or re.search(indian_state_pattern, query)
+        or re.search(
+            r"\b(?:sales?|revenue|units?)\s+(?:in|for|from)\s+"
+            r"(?:the\s+)?(?:north|south|east|west)\b"
+            r"|\b(?:north|south|east|west)\s+region\b",
+            query
+        )
+    )
+
+    if ambiguous_geography_requested:
+        clarification = (
+            "The PostgreSQL sales data has two separate geographical "
+            "dimensions: customer state and warehouse state. "
+            "Which one should I use for this analysis?"
+        )
+
+        logger.info(
+            "Supervisor requires geography clarification"
+        )
+
+        return {
+            "next_agent": "unsupported",
+            "clarification_required": True,
+            "clarification_message": clarification
+        }
+
     # 3. PARALLEL ANALYSIS
     # --------------------------------------------------
 
@@ -776,65 +850,6 @@ async def supervisor_node(state: AgentState):
             "Independent calculation and business reporting objectives detected."
         )
 
-    # 7. REGION ANALYSIS
-    # --------------------------------------------------
-
-    region_phrases = [
-        "sales by region",
-        "sale by region",
-        "by region",
-        "per region",
-        "region-wise sales",
-        "regional sales",
-        "grouped by region",
-        "sales grouped by region",
-        "revenue by region",
-        "regional breakdown",
-        "region breakdown"
-    ]
-
-    logger.info(
-        "Region routing debug | matched=%s",
-        matches_phrase(region_phrases)
-    )
-
-    specific_region_requested = bool(
-        re.search(
-            r"\b(?:sales?|revenue|units?)\s+(?:in|for|from)\s+(?:the\s+)?(?:north|south|east|west)\b"
-            r"|\b(?:north|south|east|west)\s+region\b",
-            query
-        )
-    )
-
-    has_quantity_ranking_intent = bool(
-        re.search(
-            r"\b(?:most|maximum|highest|top)\b.{0,40}\b(?:sold|selling|units|quantity)\b"
-            r"|\b(?:sold|selling)\b.{0,40}\b(?:most|maximum|highest|top)\b"
-            r"|\bmost[- ]sold\b",
-            query
-        )
-    )
-
-    has_product_ranking_intent = bool(
-        re.search(r"\bproducts?\b", query)
-    )
-
-    if (
-        specific_region_requested
-        and has_quantity_ranking_intent
-        and has_product_ranking_intent
-    ):
-        return route_to(
-            "sql_agent",
-            "Regional sales and product quantity ranking requested."
-        )
-
-    if matches_phrase(region_phrases) or specific_region_requested:
-        return route_to(
-            "region_analyst",
-            "Regional sales breakdown requested."
-        )
-    # --------------------------------------------------
     # 4. SPECIFIC DATABASE QUESTIONS
     # --------------------------------------------------
 
@@ -1100,31 +1115,31 @@ AVAILABLE AGENTS:
 1. sales_analyst
    Fetches all sales transactions.
 
-2. region_analyst
-   Fetches sales grouped by region.
-
-3. sql_agent
+2. sql_agent
    Handles specific questions, calculations, comparisons,
    rankings, pricing and database queries.
 
-4. sales_analysis
+3. sales_analysis
    Performs natural-language analysis of raw sales records.
 
-5. sales_analytics
+4. sales_analytics
    Retrieves aggregated sales KPIs, overall performance,
    monthly trends, product performance, regional performance
    and business insights.
 
-6. parallel_analysis
+5. parallel_analysis
    Performs comprehensive multi-dimensional analysis.
 
-7. unsupported
+6. unsupported
    Handles requests unrelated to sales analytics.
 
 ROUTING RULES:
 
 - Specific product questions go to sql_agent.
-- Specific regional ranking questions go to sql_agent.
+- Explicit customer-state or warehouse-state questions go to sql_agent.
+- Ask for clarification when a geographical request does not identify
+  customer state or warehouse state.
+- Never assume that a generic region means customer state or warehouse state.
 - Average selling price questions go to sql_agent.
 - Units sold questions go to sql_agent.
 - Specific calculations and comparisons go to sql_agent.
@@ -1132,9 +1147,9 @@ ROUTING RULES:
 - Use sales_analytics ONLY for overall reports, dashboards,
   summaries, KPIs and broad business insights.
 - Use sales_analysis for natural-language analysis of raw records.
-- Use parallel_analysis for combined product and regional analysis.
+- Use parallel_analysis for combined product and geographical analysis.
+- Keep customer-state and warehouse-state findings separate.
 - Use sales_analyst only for all transaction requests.
-- Use region_analyst for grouped regional data.
 - Use unsupported for unrelated requests.
 
 CONTEXT RULES:
@@ -1172,7 +1187,6 @@ Return only valid JSON:
 
     allowed_agents = {
         "sales_analyst",
-        "region_analyst",
         "sql_agent",
         "sales_analysis",
         "sales_analytics",
@@ -1212,57 +1226,29 @@ Return only valid JSON:
 # --------------------------------------------------
 
 async def sales_analyst_node(state: AgentState):
-
+    """Retrieve one bounded page of PostgreSQL order-item sales records."""
     logger.info("Sales analyst agent started")
 
-    sales_data = await call_mcp_tool("fetch_all_sales")
+    sales_data = await call_mcp_tool("fetch_order_sales")
 
-    logger.info("Sales analyst agent completed")
+    if not isinstance(sales_data, list):
+        raise RuntimeError("Order-sales tool returned invalid data.")
+
+    logger.info(
+        "Sales analyst completed | returned_order_items=%s | page_limit=1000",
+        len(sales_data)
+    )
 
     return {
         "tool_result": sales_data
     }
 
 
+
 # --------------------------------------------------
 # REGION ANALYST NODE
 # --------------------------------------------------
 
-async def region_analyst_node(state: AgentState):
-
-    logger.info("Region analyst agent started")
-
-    user_message = state.get("user_message", "")
-
-    region_match = re.search(
-        r"\b(north|south|east|west)\b",
-        user_message,
-        re.IGNORECASE
-    )
-
-    arguments = (
-        {"region": region_match.group(1).title()}
-        if region_match
-        else {}
-    )
-
-    regional_data = await call_mcp_tool(
-        "fetch_sales_by_region",
-        arguments=arguments
-    )
-
-    if isinstance(regional_data, dict):
-        regional_data = [regional_data]
-
-    logger.info(
-        "Region analyst agent completed | requested_region=%s | records=%s",
-        arguments.get("region", "all"),
-        len(regional_data) if isinstance(regional_data, list) else 0
-    )
-
-    return {
-        "tool_result": regional_data
-    }
 
 # --------------------------------------------------
 # SQL AGENT NODE
@@ -1282,8 +1268,75 @@ async def sql_agent_node(state: AgentState):
         limit=4
     )
 
+    sql_question = state["user_message"]
+    dimension_answer = re.sub(
+        r"^use\s+",
+        "",
+        sql_question.strip().lower()
+    ).strip(" .")
+
+    dimension_aliases = {
+        "customer state": "customer state",
+        "customer states": "customer state",
+        "warehouse state": "warehouse state",
+        "warehouse states": "warehouse state",
+    }
+
+    selected_dimension = dimension_aliases.get(dimension_answer)
+
+    def message_text(message):
+        content = getattr(message, "content", "")
+        if isinstance(content, list):
+            content = " ".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict)
+            )
+        if isinstance(content, str):
+            try:
+                parsed = json.loads(content)
+                if isinstance(parsed, dict):
+                    content = parsed.get("answer", content)
+                elif isinstance(parsed, list):
+                    content = " ".join(
+                        part.get("text", "")
+                        for part in parsed
+                        if isinstance(part, dict)
+                    )
+            except (TypeError, ValueError):
+                pass
+        return str(content).strip()
+
+    if selected_dimension and previous_messages:
+        last_previous = previous_messages[-1]
+        clarification_text = message_text(last_previous).lower()
+
+        is_geography_clarification = (
+            getattr(last_previous, "type", None) == "ai"
+            and "two separate geographical dimensions" in clarification_text
+            and "customer state" in clarification_text
+            and "warehouse state" in clarification_text
+        )
+
+        if is_geography_clarification:
+            original_request = None
+            for message in reversed(previous_messages[:-1]):
+                if getattr(message, "type", None) == "human":
+                    original_request = message_text(message)
+                    break
+
+            if original_request:
+                sql_question = (
+                    f"Original request: {original_request}\n"
+                    f"Geographical dimension: {selected_dimension}. "
+                    "Answer only the original request and preserve its "
+                    "requested entities, comparison, and scope. Do not "
+                    "expand it into a full state-wise report unless the "
+                    "original request asks for one."
+                )
+
     result = await run_sql_agent(
-        state["user_message"],
+        sql_question,
         chat_history
     )
 
@@ -1297,38 +1350,99 @@ async def sql_agent_node(state: AgentState):
     }
 
 
-# --------------------------------------------------
-# SALES ANALYSIS NODE
-# --------------------------------------------------
-
 async def sales_analysis_node(state: AgentState):
-
+    """Analyze SQL-aggregated PostgreSQL sales data."""
     node_start = time.perf_counter()
-
     logger.info("Sales analysis agent started")
 
-    sales_data = await call_mcp_tool("fetch_all_sales")
+    overall_result, product_result = await asyncio.gather(
+        call_mcp_tool(
+            "execute_business_query",
+            arguments={
+                "query": """
+                    SELECT
+                        COUNT(*) AS total_order_items,
+                        COUNT(DISTINCT order_id) AS total_orders,
+                        COALESCE(SUM(quantity), 0) AS total_units,
+                        COALESCE(SUM(line_total), 0) AS total_revenue,
+                        COALESCE(
+                            SUM(line_total) / NULLIF(SUM(quantity), 0),
+                            0
+                        ) AS average_revenue_per_unit
+                    FROM public.order_items
+                """
+            }
+        ),
+        call_mcp_tool(
+            "execute_business_query",
+            arguments={
+                "query": """
+                    SELECT
+                        p.name AS product,
+                        SUM(oi.quantity) AS units_sold,
+                        SUM(oi.line_total) AS total_revenue
+                    FROM public.order_items AS oi
+                    JOIN public.products AS p
+                        ON p.id = oi.product_id
+                    GROUP BY p.id, p.name
+                    ORDER BY total_revenue DESC, p.name ASC
+                """
+            }
+        )
+    )
+
+    def extract_rows(result, source_name):
+        if (
+            not isinstance(result, dict)
+            or result.get("status") != "ok"
+            or not isinstance(result.get("rows"), list)
+        ):
+            raise RuntimeError(
+                f"PostgreSQL {source_name} query returned invalid data."
+            )
+        return result["rows"]
+
+    overall_rows = extract_rows(overall_result, "overall totals")
+    product_rows = extract_rows(product_result, "product totals")
+
+    if len(overall_rows) != 1:
+        raise RuntimeError("PostgreSQL overall totals returned invalid data.")
+
+    totals = overall_rows[0]
+    calculations = {
+        "total_records": totals.get("total_order_items", 0),
+        "total_order_items": totals.get("total_order_items", 0),
+        "total_orders": totals.get("total_orders", 0),
+        "total_units": totals.get("total_units", 0),
+        "total_revenue": totals.get("total_revenue", 0),
+        "average_revenue_per_unit": totals.get(
+            "average_revenue_per_unit", 0
+        )
+    }
 
     prompt = f"""
 You are an AI Sales Analyst.
 
-Analyze the supplied sales records.
+Analyze the SQL-verified PostgreSQL business aggregates.
 
 USER QUESTION:
 {state["user_message"]}
 
-SALES DATA:
-{json.dumps(sales_data, ensure_ascii=False)}
+OVERALL SALES TOTALS:
+{json.dumps(calculations, ensure_ascii=False)}
+
+PRODUCT PERFORMANCE:
+{json.dumps(product_rows, ensure_ascii=False)}
 
 STRICT RULES:
-- Use only supplied records.
-- Revenue = quantity * unit_price.
-- Do not invent dates, years or trends.
+- SQL results are the source of truth for all numerical values.
+- Revenue is SUM(order_items.line_total), not quantity multiplied by unit_price.
+- total_order_items and total_orders are different measures.
+- Do not treat order-item counts as order counts.
+- Do not invent figures, dates, years or trends.
 - Do not invent costs, profits or profit margins.
-- Cost and profit data are unavailable.
-- Revenue per unit is not profit margin.
-- Calculate totals from the records.
 - Monetary values are in INR.
+- Do not recalculate or alter the supplied totals.
 - Return valid JSON only.
 
 FORMAT:
@@ -1337,8 +1451,11 @@ FORMAT:
     "key_findings": [],
     "calculations": {{
         "total_records": 0,
+        "total_order_items": 0,
+        "total_orders": 0,
         "total_units": 0,
-        "total_revenue": 0
+        "total_revenue": 0,
+        "average_revenue_per_unit": 0
     }}
 }}
 """
@@ -1350,27 +1467,29 @@ FORMAT:
 
     try:
         analysis = parse_json_response(llm_response)
-
+        if not isinstance(analysis, dict):
+            raise ValueError("Sales analysis response must be a JSON object.")
     except (ValueError, TypeError):
-
         logger.warning(
             "Sales analysis returned invalid JSON | using raw LLM response"
         )
-
         analysis = {
-            "answer": llm_response,
-            "key_findings": [],
-            "calculations": {}
+            "answer": (
+                llm_response
+                if isinstance(llm_response, str)
+                else "Sales analysis completed."
+            ),
+            "key_findings": []
         }
 
-    if isinstance(analysis.get("answer"), str):
+    analysis["calculations"] = calculations
 
+    if isinstance(analysis.get("answer"), str):
         analysis["answer"] = format_currency_in_answer(
             analysis["answer"]
         )
 
     if isinstance(analysis.get("key_findings"), list):
-
         analysis["key_findings"] = [
             format_currency_in_answer(item)
             if isinstance(item, str)
@@ -1388,14 +1507,15 @@ FORMAT:
     }
 
 
+
 # --------------------------------------------------
 def _handle_parallel_source_results(source_results):
 
     source_names = (
-        "all_sales",
-        "regional_sales",
         "product_sales",
-        "overall_totals"
+        "customer_state_sales",
+        "warehouse_state_sales",
+        "overall_totals",
     )
 
     results = list(source_results)
@@ -1404,7 +1524,6 @@ def _handle_parallel_source_results(source_results):
         raise RuntimeError("Unexpected number of parallel source results.")
 
     for index, source_name in enumerate(source_names):
-
         result = results[index]
 
         if isinstance(result, asyncio.CancelledError):
@@ -1414,11 +1533,10 @@ def _handle_parallel_source_results(source_results):
             raise result
 
         if isinstance(result, Exception):
-
             logger.error(
                 "Parallel source unavailable | source=%s error_type=%s",
                 source_name,
-                type(result).__name__
+                type(result).__name__,
             )
 
             if source_name == "overall_totals":
@@ -1428,109 +1546,135 @@ def _handle_parallel_source_results(source_results):
 
             results[index] = []
 
-    totals = results[3]
+    def extract_rows(result, source_name):
+        if isinstance(result, list):
+            return result
 
-    if isinstance(totals, list):
-        totals = totals[0] if totals else None
+        if isinstance(result, dict):
+            if result.get("status") == "ok":
+                rows = result.get("rows")
+                if isinstance(rows, list):
+                    return rows
 
-    if not isinstance(totals, dict):
+            for key in ("data", "results"):
+                rows = result.get(key)
+                if isinstance(rows, list):
+                    return rows
+
+        logger.warning(
+            "Parallel source returned invalid row data | source=%s",
+            source_name,
+        )
+        return []
+
+    product_sales = extract_rows(results[0], "product_sales")
+    customer_state_sales = extract_rows(
+        results[1], "customer_state_sales"
+    )
+    warehouse_state_sales = extract_rows(
+        results[2], "warehouse_state_sales"
+    )
+
+    totals_result = results[3]
+
+    if (
+        not isinstance(totals_result, dict)
+        or totals_result.get("status") != "ok"
+        or not isinstance(totals_result.get("rows"), list)
+        or not totals_result["rows"]
+        or not isinstance(totals_result["rows"][0], dict)
+    ):
         raise RuntimeError(
             "Required overall sales totals source returned invalid data."
         )
 
-    return results[0], results[1], results[2], totals
+    totals = totals_result["rows"][0]
 
+    return (
+        product_sales,
+        customer_state_sales,
+        warehouse_state_sales,
+        totals,
+    )
 
-# PARALLEL MULTI-AGENT COLLABORATION
-# --------------------------------------------------
 
 async def parallel_analysis_node(state: AgentState):
 
     node_start = time.perf_counter()
+    logger.info("Parallel PostgreSQL analysis started")
 
-    logger.info("Parallel analysis started")
+    product_query = """
+        SELECT
+            p.name AS product,
+            SUM(oi.quantity) AS units_sold,
+            SUM(oi.line_total) AS total_revenue,
+            ROUND(
+                100.0 * SUM(oi.line_total) /
+                NULLIF(
+                    (SELECT SUM(line_total) FROM public.order_items),
+                    0
+                ),
+                2
+            ) AS revenue_contribution_percent
+        FROM public.order_items AS oi
+        JOIN public.products AS p
+            ON p.id = oi.product_id
+        GROUP BY p.id, p.name
+        ORDER BY total_revenue DESC, product ASC
+    """
 
-    logger.info(
-        "Collecting source data | agents=mcp_sales,mcp_region,sql_product,sql_totals"
-    )
+    totals_query = """
+        SELECT
+            COUNT(*) AS total_order_items,
+            COUNT(DISTINCT order_id) AS total_orders,
+            COALESCE(SUM(quantity), 0) AS total_units,
+            COALESCE(SUM(line_total), 0) AS total_revenue,
+            COALESCE(
+                SUM(line_total) / NULLIF(SUM(quantity), 0),
+                0
+            ) AS average_revenue_per_unit
+        FROM public.order_items
+    """
 
     source_results = await asyncio.gather(
-
-        call_mcp_tool("fetch_all_sales"),
-
-        call_mcp_tool("fetch_sales_by_region"),
-
         call_mcp_tool(
-            "execute_sales_query",
-            arguments={
-                "query": """
-                    SELECT
-                        product,
-                        SUM(quantity) AS units_sold,
-                        SUM(quantity * unit_price) AS total_revenue,
-                        ROUND(
-                            SUM(quantity * unit_price) * 100.0 /
-                            (SELECT SUM(quantity * unit_price) FROM sales),
-                            2
-                        ) AS revenue_contribution_percent
-                    FROM sales
-                    GROUP BY product
-                    ORDER BY total_revenue DESC
-                """
-            }
+            "execute_business_query",
+            arguments={"query": product_query},
         ),
-
+        call_mcp_tool("fetch_sales_by_customer_state"),
+        call_mcp_tool("fetch_sales_by_warehouse_state"),
         call_mcp_tool(
-            "execute_sales_query",
-            arguments={
-                "query": """
-                    SELECT
-                        COUNT(*) AS total_records,
-                        SUM(quantity) AS total_units,
-                        SUM(quantity * unit_price) AS total_revenue,
-                        ROUND(
-                            SUM(quantity * unit_price) * 1.0 /
-                            SUM(quantity),
-                            2
-                        ) AS average_revenue_per_unit
-                    FROM sales
-                """
-            }
+            "execute_business_query",
+            arguments={"query": totals_query},
         ),
-
-        return_exceptions=True
+        return_exceptions=True,
     )
 
-    all_sales, regional_sales, product_sales, totals = (
-        _handle_parallel_source_results(source_results)
+    (
+        product_sales,
+        customer_state_sales,
+        warehouse_state_sales,
+        totals,
+    ) = _handle_parallel_source_results(source_results)
+
+    logger.info(
+        "Parallel source collection completed | products=%s "
+        "customer_states=%s warehouse_states=%s",
+        len(product_sales),
+        len(customer_state_sales),
+        len(warehouse_state_sales),
     )
 
-    logger.info("Parallel source data collection completed")
-
-    if isinstance(product_sales, dict):
-
-        product_sales = product_sales.get(
-            "data",
-            product_sales.get("results", [])
-        )
-
-    if isinstance(regional_sales, dict):
-
-        regional_sales = regional_sales.get(
-            "data",
-            regional_sales.get("results", [])
-        )
-
-    if not isinstance(product_sales, list):
-        product_sales = []
-
-    if not isinstance(regional_sales, list):
-        regional_sales = []
+    def numeric(value):
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
 
     top_product_data = (
         max(
             product_sales,
-            key=lambda item: item.get("total_revenue", 0)
+            key=lambda item: numeric(item.get("total_revenue")),
         )
         if product_sales else {}
     )
@@ -1538,9 +1682,41 @@ async def parallel_analysis_node(state: AgentState):
     highest_volume_product = (
         max(
             product_sales,
-            key=lambda item: item.get("units_sold", 0)
+            key=lambda item: numeric(item.get("units_sold")),
         )
         if product_sales else {}
+    )
+
+    top_customer_state_data = (
+        max(
+            customer_state_sales,
+            key=lambda item: numeric(item.get("total_revenue")),
+        )
+        if customer_state_sales else {}
+    )
+
+    highest_volume_customer_state = (
+        max(
+            customer_state_sales,
+            key=lambda item: numeric(item.get("total_units")),
+        )
+        if customer_state_sales else {}
+    )
+
+    top_warehouse_state_data = (
+        max(
+            warehouse_state_sales,
+            key=lambda item: numeric(item.get("total_revenue")),
+        )
+        if warehouse_state_sales else {}
+    )
+
+    highest_volume_warehouse_state = (
+        max(
+            warehouse_state_sales,
+            key=lambda item: numeric(item.get("total_units")),
+        )
+        if warehouse_state_sales else {}
     )
 
     product_fallback = {
@@ -1551,76 +1727,57 @@ async def parallel_analysis_node(state: AgentState):
         "product_insights": [
             (
                 f"{item.get('product', 'Unknown')} generated "
-                f"INR {item.get('total_revenue', 0):,.2f} "
-                f"from {item.get('units_sold', 0)} units, "
-                f"contributing "
+                f"INR {numeric(item.get('total_revenue')):,.2f} "
+                f"from {item.get('units_sold', 0)} units, contributing "
                 f"{item.get('revenue_contribution_percent', 0)}% "
-                f"of total revenue."
+                "of total revenue."
             )
             for item in product_sales
         ],
-        "recommendations": [
-            (
-                f"Review the sales performance of "
-                f"{top_product_data.get('product', 'the leading product')} "
-                "to understand the factors supporting its revenue contribution."
-            )
-        ] if product_sales else []
+        "recommendations": (
+            [
+                (
+                    f"Review the performance of "
+                    f"{top_product_data.get('product', 'the leading product')} "
+                    "to understand its revenue contribution."
+                )
+            ]
+            if product_sales else []
+        ),
     }
 
-    def get_region_revenue(item):
-
-        return item.get(
-            "total_revenue",
-            item.get("revenue", 0)
-        ) or 0
-
-    def get_region_units(item):
-
-        return item.get(
-            "total_units",
-            item.get(
-                "units_sold",
-                item.get("quantity", 0)
-            )
-        ) or 0
-
-    top_region_data = (
-        max(
-            regional_sales,
-            key=get_region_revenue
-        )
-        if regional_sales else {}
-    )
-
-    highest_volume_region = (
-        max(
-            regional_sales,
-            key=get_region_units
-        )
-        if regional_sales else {}
-    )
-
-    region_fallback = {
-        "top_region": top_region_data.get("region", "Unknown"),
-        "highest_volume_region": highest_volume_region.get(
-            "region", "Unknown"
+    geography_fallback = {
+        "top_customer_state": top_customer_state_data.get(
+            "state", "Unknown"
         ),
-        "regional_insights": [
+        "highest_volume_customer_state": highest_volume_customer_state.get(
+            "state", "Unknown"
+        ),
+        "top_warehouse_state": top_warehouse_state_data.get(
+            "state", "Unknown"
+        ),
+        "highest_volume_warehouse_state": highest_volume_warehouse_state.get(
+            "state", "Unknown"
+        ),
+        "customer_state_insights": [
             (
-                f"{item.get('region', 'Unknown')} generated "
-                f"INR {get_region_revenue(item):,.2f} "
-                f"across {get_region_units(item)} units."
+                f"Customers in {item.get('state', 'Unknown')} generated "
+                f"INR {numeric(item.get('total_revenue')):,.2f} "
+                f"across {item.get('total_orders', 0)} orders "
+                f"and {item.get('total_units', 0)} units."
             )
-            for item in regional_sales
+            for item in customer_state_sales
         ],
-        "recommendations": [
+        "warehouse_state_insights": [
             (
-                f"Review the sales performance of the "
-                f"{top_region_data.get('region', 'leading')} region "
-                "to identify practices that may be useful elsewhere."
+                f"Warehouses in {item.get('state', 'Unknown')} fulfilled "
+                f"orders associated with INR "
+                f"{numeric(item.get('total_revenue')):,.2f} revenue "
+                f"and {item.get('total_units', 0)} units."
             )
-        ] if regional_sales else []
+            for item in warehouse_state_sales
+        ],
+        "recommendations": [],
     }
 
     # --------------------------------------------------
@@ -1629,14 +1786,10 @@ async def parallel_analysis_node(state: AgentState):
 
     async def product_analyst():
 
-        agent_start = time.perf_counter()
-
-        logger.info("Product analyst started")
-
         prompt = f"""
 You are a Product Sales Analyst.
 
-Analyze the following SQL-verified product data.
+Analyze only the SQL-verified PostgreSQL product data.
 
 PRODUCT DATA:
 {json.dumps(product_sales, ensure_ascii=False)}
@@ -1646,8 +1799,9 @@ OVERALL TOTALS:
 
 Rules:
 - SQL values are the source of truth.
-- Identify the highest revenue and volume products.
-- Do not invent figures or trends.
+- Identify the highest revenue and highest volume products.
+- Revenue is order_items.line_total.
+- Do not invent figures, trends, or dates.
 - Do not claim profit or profitability.
 - Return valid JSON only.
 
@@ -1659,131 +1813,103 @@ Format:
     "recommendations": []
 }}
 """
-
         try:
-
             result = await generate_response(
                 prompt,
-                agent_name="product_analyst"
+                agent_name="product_analyst",
             )
-
             parsed = parse_json_response(result)
-
             if not isinstance(parsed, dict):
                 raise ValueError("Invalid product analysis")
-
-            logger.info("Product analyst completed | duration=%.3fs", time.perf_counter() - agent_start)
-
             return parsed
 
         except Exception as exc:
-
             logger.error(
-                "Product analyst LLM failed | using SQL-based fallback | duration=%.3fs | error_type=%s",
-                time.perf_counter() - agent_start,
-                type(exc).__name__
+                "Product analyst failed | using SQL fallback | error_type=%s",
+                type(exc).__name__,
             )
-
             return product_fallback
 
     # --------------------------------------------------
-    # REGIONAL ANALYST
+    # CUSTOMER AND WAREHOUSE GEOGRAPHY ANALYST
     # --------------------------------------------------
 
-    async def region_analyst():
-
-        agent_start = time.perf_counter()
-
-        logger.info("Regional analyst started")
+    async def geography_analyst():
 
         prompt = f"""
-You are a Regional Sales Analyst.
+You are a Business Geography Analyst.
 
-Analyze the SQL-verified regional sales data.
+Analyze these two independent PostgreSQL sales breakdowns.
 
-REGIONAL DATA:
-{json.dumps(regional_sales, ensure_ascii=False)}
+CUSTOMER-STATE SALES:
+{json.dumps(customer_state_sales, ensure_ascii=False)}
+
+WAREHOUSE-STATE SALES:
+{json.dumps(warehouse_state_sales, ensure_ascii=False)}
 
 OVERALL TOTALS:
 {json.dumps(totals, ensure_ascii=False)}
 
 Rules:
-- Identify the highest revenue and volume regions.
+- Customer-state sales describe the location of customers.
+- Warehouse-state sales describe the location of order warehouses.
+- Keep these dimensions separate.
+- Never add or combine their revenue or order totals.
+- Identify the leading state by revenue and units for each dimension.
 - Use only supplied data.
-- Do not invent figures or trends.
+- Do not invent figures, trends, or dates.
 - Do not claim profit or profitability.
 - Return valid JSON only.
 
 Format:
 {{
-    "top_region": "",
-    "highest_volume_region": "",
-    "regional_insights": [],
+    "top_customer_state": "",
+    "highest_volume_customer_state": "",
+    "top_warehouse_state": "",
+    "highest_volume_warehouse_state": "",
+    "customer_state_insights": [],
+    "warehouse_state_insights": [],
     "recommendations": []
 }}
 """
-
         try:
-
             result = await generate_response(
                 prompt,
-                agent_name="region_analyst"
+                agent_name="geography_analyst",
             )
-
             parsed = parse_json_response(result)
-
             if not isinstance(parsed, dict):
-                raise ValueError("Invalid regional analysis")
-
-            logger.info("Regional analyst completed | duration=%.3fs", time.perf_counter() - agent_start)
-
+                raise ValueError("Invalid geography analysis")
             return parsed
 
         except Exception as exc:
-
             logger.error(
-                "Regional analyst LLM failed | using SQL-based fallback | duration=%.3fs | error_type=%s",
-                time.perf_counter() - agent_start,
-                type(exc).__name__
+                "Geography analyst failed | using SQL fallback | error_type=%s",
+                type(exc).__name__,
             )
-
-            return region_fallback
+            return geography_fallback
 
     # --------------------------------------------------
-    # SQL ANALYST
+    # SQL VALIDATION
     # --------------------------------------------------
 
     async def sql_analyst():
-
-        agent_start = time.perf_counter()
-
-        logger.info("SQL analyst validation started")
-
-        result = {
+        return {
             "validated_totals": totals,
             "product_totals": product_sales,
-            "regional_totals": regional_sales
+            "customer_state_totals": customer_state_sales,
+            "warehouse_state_totals": warehouse_state_sales,
         }
 
-        logger.info("SQL analyst validation completed | duration=%.3fs", time.perf_counter() - agent_start)
-
-        return result
-
-    # --------------------------------------------------
-    # EXECUTE SPECIALISTS CONCURRENTLY
-    # --------------------------------------------------
-
-    logger.info("Executing specialist agents concurrently")
-
-    product_findings, region_findings, sql_findings = await asyncio.gather(
-        product_analyst(),
-        region_analyst(),
-        sql_analyst()
+    product_findings, geography_findings, sql_findings = (
+        await asyncio.gather(
+            product_analyst(),
+            geography_analyst(),
+            sql_analyst(),
+        )
     )
 
-    logger.info("All specialist agents completed")
-
-    logger.info("Final synthesis started")
+    logger.info("Parallel specialist analysis completed")
 
     synthesis_prompt = f"""
 You are the Lead Business Analyst.
@@ -1793,19 +1919,21 @@ Combine these specialist findings into a concise business analysis.
 PRODUCT ANALYST:
 {json.dumps(product_findings, ensure_ascii=False)}
 
-REGIONAL ANALYST:
-{json.dumps(region_findings, ensure_ascii=False)}
+GEOGRAPHY ANALYST:
+{json.dumps(geography_findings, ensure_ascii=False)}
 
 SQL VALIDATION:
 {json.dumps(sql_findings, ensure_ascii=False)}
 
 Requirements:
 - Summarize overall sales performance.
-- Identify the best-performing product and region.
-- Include meaningful product and regional insights.
-- Provide supported recommendations.
-- Use SQL as the source of truth for all numerical values.
-- Do not invent figures, trends or dates.
+- Identify the best-performing product.
+- Report customer-state and warehouse-state leaders separately.
+- Never combine customer-state and warehouse-state totals.
+- Use SQL as the source of truth for numerical values.
+- total_records is a compatibility alias for total_order_items.
+- Distinguish order-item count from distinct order count.
+- Do not invent figures, trends, or dates.
 - Do not claim profit or profitability.
 - Use INR currency.
 - Return valid JSON only.
@@ -1814,97 +1942,108 @@ Required JSON:
 {{
     "overall_performance": "",
     "total_records": 0,
+    "total_order_items": 0,
+    "total_orders": 0,
     "total_units": 0,
     "total_revenue": 0,
     "average_revenue_per_unit": 0,
     "top_product": "",
-    "top_region": "",
+    "top_customer_state": "",
+    "top_warehouse_state": "",
     "insights": [],
     "recommendations": []
 }}
 """
 
     try:
-
         final_result = await generate_response(
             synthesis_prompt,
-            agent_name="final_synthesis"
+            agent_name="final_synthesis",
         )
-
         final_analysis = parse_json_response(final_result)
-
+        if not isinstance(final_analysis, dict):
+            raise ValueError("Invalid final synthesis")
         logger.info("LLM final synthesis completed")
 
     except Exception as exc:
-
         logger.error(
-            "Final synthesis LLM failed | using deterministic fallback | error_type=%s",
-            type(exc).__name__
+            "Final synthesis failed | using deterministic fallback | "
+            "error_type=%s",
+            type(exc).__name__,
         )
 
-        total_records = totals.get("total_records", 0) or 0
+        total_order_items = totals.get("total_order_items", 0) or 0
+        total_orders = totals.get("total_orders", 0) or 0
         total_units = totals.get("total_units", 0) or 0
         total_revenue = totals.get("total_revenue", 0) or 0
-
         average_revenue = totals.get(
-            "average_revenue_per_unit",
-            0
+            "average_revenue_per_unit", 0
         ) or 0
 
         final_analysis = {
             "overall_performance": (
-                f"The business recorded INR {total_revenue:,.2f} "
-                f"in revenue across {total_records} records "
-                f"and {total_units} units. "
-                f"Average revenue per unit was INR {average_revenue:,.2f}."
+                f"The business recorded INR "
+                f"{numeric(total_revenue):,.2f} in revenue across "
+                f"{total_orders} orders and {total_order_items} "
+                f"order items, representing {total_units} units. "
+                f"Average revenue per unit was INR "
+                f"{numeric(average_revenue):,.2f}."
             ),
-            "total_records": total_records,
+            "total_records": total_order_items,
+            "total_order_items": total_order_items,
+            "total_orders": total_orders,
             "total_units": total_units,
             "total_revenue": total_revenue,
             "average_revenue_per_unit": average_revenue,
             "top_product": top_product_data.get("product", "Unknown"),
-            "top_region": top_region_data.get("region", "Unknown"),
+            "top_customer_state": top_customer_state_data.get(
+                "state", "Unknown"
+            ),
+            "top_warehouse_state": top_warehouse_state_data.get(
+                "state", "Unknown"
+            ),
             "insights": (
                 product_findings.get("product_insights", [])
-                + region_findings.get("regional_insights", [])
+                + geography_findings.get("customer_state_insights", [])
+                + geography_findings.get("warehouse_state_insights", [])
             ),
             "recommendations": (
                 product_findings.get("recommendations", [])
-                + region_findings.get("recommendations", [])
-            )
+                + geography_findings.get("recommendations", [])
+            ),
         }
 
-    # --------------------------------------------------
-    # ENFORCE SQL-VERIFIED NUMBERS
-    # --------------------------------------------------
+    # SQL-derived totals and leaders always override LLM-generated values.
+    total_order_items = totals.get("total_order_items")
+    total_orders = totals.get("total_orders")
 
     final_analysis.update({
-        "total_records": totals.get("total_records"),
+        "total_records": total_order_items,
+        "total_order_items": total_order_items,
+        "total_orders": total_orders,
         "total_units": totals.get("total_units"),
         "total_revenue": totals.get("total_revenue"),
         "average_revenue_per_unit": totals.get(
             "average_revenue_per_unit"
         ),
         "top_product": top_product_data.get("product", "Unknown"),
-        "top_region": top_region_data.get("region", "Unknown")
+        "top_customer_state": top_customer_state_data.get(
+            "state", "Unknown"
+        ),
+        "top_warehouse_state": top_warehouse_state_data.get(
+            "state", "Unknown"
+        ),
     })
 
-    # --------------------------------------------------
-    # STANDARDIZE INR CURRENCY FORMATTING
-    # --------------------------------------------------
-
     if isinstance(final_analysis.get("overall_performance"), str):
-
         final_analysis["overall_performance"] = (
             format_currency_in_answer(
                 final_analysis["overall_performance"]
             )
         )
 
-    for field in ["insights", "recommendations"]:
-
+    for field in ("insights", "recommendations"):
         if isinstance(final_analysis.get(field), list):
-
             final_analysis[field] = [
                 format_currency_in_answer(item)
                 if isinstance(item, str)
@@ -1913,17 +2052,12 @@ Required JSON:
             ]
 
     logger.info(
-        "INR currency formatting completed"
+        "Parallel PostgreSQL analysis completed | duration=%.3fs",
+        time.perf_counter() - node_start,
     )
 
-    logger.info(
-        "Parallel analysis completed | duration=%.3fs",
-        time.perf_counter() - node_start
-    )
+    return {"tool_result": final_analysis}
 
-    return {
-        "tool_result": final_analysis
-    }
 
 
 # --------------------------------------------------
@@ -1937,7 +2071,6 @@ Required JSON:
 
 PLANNED_AGENT_NODES = {
     "sales_analyst": sales_analyst_node,
-    "region_analyst": region_analyst_node,
     "sales_analysis": sales_analysis_node,
     "sales_analytics": sales_analytics_node,
     "sql_agent": sql_agent_node,
@@ -2034,23 +2167,20 @@ AVAILABLE SPECIALISTS:
 1. sales_analyst
    Retrieves all sales transactions.
 
-2. region_analyst
-   Retrieves sales grouped by region.
-
-3. sales_analysis
+2. sales_analysis
    Performs natural-language analysis of sales records.
 
-4. sales_analytics
+3. sales_analytics
    Produces aggregated sales KPIs, monthly trends and business reports.
 
-5. sql_agent
+4. sql_agent
    Answers specific database questions, calculations, comparisons,
    rankings and filtered queries.
 
 RULES:
 
 - Return between 2 and 3 independent tasks.
-- Use only the five exact agent names listed above.
+- Use only the four exact agent names listed above.
 - Each task must have a focused, independently answerable question.
 - Each task must specify its expected_result.
 - Use sql_agent for precise numerical calculations and rankings.
@@ -2326,30 +2456,23 @@ def response_node(state: AgentState):
                 else []
             )
 
+            page_size = 1000
+            returned_records = len(sales_data)
+            has_more = returned_records == page_size
+
             answer = (
-                f"Successfully retrieved {len(sales_data)} "
-                f"sales transactions."
+                f"Retrieved {returned_records} order-item records "
+                f"in one page."
             )
+
+            if has_more:
+                answer += (
+                    " This page reached the 1,000-record limit; "
+                    "additional records may exist."
+                )
 
             data = sales_data
-            total_records = len(sales_data)
-            generated_sql = None
-
-        elif agent == "region_analyst":
-
-            region_data = (
-                result
-                if isinstance(result, list)
-                else []
-            )
-
-            answer = (
-                f"Successfully retrieved sales data for "
-                f"{len(region_data)} regions."
-            )
-
-            data = region_data
-            total_records = len(region_data)
+            total_records = returned_records
             generated_sql = None
 
         elif agent == "sql_agent":
@@ -2556,9 +2679,12 @@ def response_node(state: AgentState):
 
             data = result
 
-            total_records = result.get(
-                "calculations", {}
-            ).get("total_records", 0)
+            calculations = result.get("calculations", {})
+
+            total_records = calculations.get(
+                "total_order_items",
+                calculations.get("total_records", 0)
+            )
 
             generated_sql = None
 
@@ -2585,14 +2711,32 @@ def response_node(state: AgentState):
 
             generated_sql = None
 
+        metadata = {
+            "agent": agent,
+            "total_records": total_records,
+            "generated_sql": generated_sql
+        }
+
+        if agent == "sales_analyst":
+            metadata.update({
+                "page_size": 1000,
+                "has_more": len(data) == 1000
+            })
+
+        elif agent == "sales_analysis":
+            calculations = result.get("calculations", {})
+            metadata.update({
+                "total_order_items": calculations.get(
+                    "total_order_items",
+                    calculations.get("total_records", 0)
+                ),
+                "total_orders": calculations.get("total_orders", 0)
+            })
+
         response = {
             "answer": answer,
             "data": data,
-            "metadata": {
-                "agent": agent,
-                "total_records": total_records,
-                "generated_sql": generated_sql
-            }
+            "metadata": metadata
         }
 
     logger.info(
@@ -2628,11 +2772,9 @@ async def unsupported_node(state: AgentState):
 
     if clarification_required:
 
-        answer = (
-            "I need a little more context to answer that. "
-            "Which product or region are you referring to? "
-            "For example: Laptop, Mobile, Tablet, "
-            "North, South, East, or West."
+        answer = state.get("clarification_message") or (
+            "Please clarify whether you mean customer state "
+            "or warehouse state."
         )
 
         agent = "clarification"
@@ -2645,7 +2787,7 @@ async def unsupported_node(state: AgentState):
 
         answer = (
             "I can currently answer questions about sales, "
-            "revenue, products, and regions. "
+            "revenue, products, customer states and warehouse states. "
             "Please ask me a sales-related question."
         )
 

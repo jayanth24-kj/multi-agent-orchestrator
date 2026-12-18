@@ -1,49 +1,45 @@
-
-import pytest
+﻿import pytest
+from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, AIMessage
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import StateGraph, START, END
 
+from app.config import settings
 from app.orchestrator.state import AgentState
 
 
 @pytest.mark.asyncio
-async def test_conversation_memory_persists_between_requests(
-    tmp_path
-):
+async def test_conversation_memory_persists_between_requests():
+    thread_id = f"memory-test-{uuid4()}"
 
-    checkpoint_db = tmp_path / "test_memory.sqlite"
-
-    graph = StateGraph(AgentState)
-
-    async def memory_node(state: AgentState):
-        previous_messages = state["messages"]
-
-        return {
-            "messages": [
-                AIMessage(
-                    content=f"Processed: {state['user_message']}"
-                )
-            ],
-            "final_response": {
-                "answer": "Memory test successful"
-            }
-        }
-
-    graph.add_node("memory", memory_node)
-    graph.add_edge(START, "memory")
-    graph.add_edge("memory", END)
-
-    async with AsyncSqliteSaver.from_conn_string(
-        str(checkpoint_db)
+    async with AsyncPostgresSaver.from_conn_string(
+        settings.get_checkpoint_connection_string()
     ) as checkpointer:
+
+        graph = StateGraph(AgentState)
+
+        async def memory_node(state: AgentState):
+            return {
+                "messages": [
+                    AIMessage(
+                        content=f"Processed: {state['user_message']}"
+                    )
+                ],
+                "final_response": {
+                    "answer": "Memory test successful"
+                }
+            }
+
+        graph.add_node("memory", memory_node)
+        graph.add_edge(START, "memory")
+        graph.add_edge("memory", END)
 
         app = graph.compile(checkpointer=checkpointer)
 
         config = {
             "configurable": {
-                "thread_id": "memory-test-001"
+                "thread_id": thread_id
             }
         }
 
@@ -91,13 +87,10 @@ async def test_conversation_memory_persists_between_requests(
 
 @pytest.mark.asyncio
 async def test_production_run_workflow_preserves_contextual_history(
-    tmp_path,
     monkeypatch
 ):
     import app.orchestrator.graph as graph_module
 
-    from langchain_core.messages import AIMessage
-    from langgraph.graph import StateGraph, START, END
     from app.orchestrator.nodes import supervisor_node
 
     captured_histories = []
@@ -156,31 +149,19 @@ async def test_production_run_workflow_preserves_contextual_history(
     test_graph.add_edge("response", END)
     test_graph.add_edge("unsupported", END)
 
-    monkeypatch.setattr(
-        graph_module,
-        "workflow",
-        test_graph
-    )
-
-    monkeypatch.setattr(
-        graph_module,
-        "CHECKPOINT_DB",
-        tmp_path / "production_workflow_test.sqlite"
-    )
-
+    monkeypatch.setattr(graph_module, "workflow", test_graph)
     monkeypatch.setattr(
         graph_module,
         "start_provider_tracking",
         lambda: None
     )
-
     monkeypatch.setattr(
         graph_module,
         "get_provider_usage",
         lambda: {}
     )
 
-    conversation_id = "production-memory-test"
+    conversation_id = f"production-memory-{uuid4()}"
 
     first_result = await graph_module.run_workflow(
         "Which product has the highest revenue?",

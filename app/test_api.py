@@ -1,4 +1,4 @@
-﻿
+
 from uuid import UUID
 
 import pytest
@@ -295,7 +295,8 @@ def test_sales_summary_with_filters(client, monkeypatch):
             "start_date": "2026-01-01",
             "end_date": "2026-12-31",
             "product": "Laptop",
-            "region": "North"
+            "customer_state": "Karnataka",
+            "warehouse_state": "Tamil Nadu"
         }
     )
 
@@ -305,7 +306,8 @@ def test_sales_summary_with_filters(client, monkeypatch):
         "start_date": "2026-01-01",
         "end_date": "2026-12-31",
         "product": "Laptop",
-        "region": "North"
+        "customer_state": "Karnataka",
+        "warehouse_state": "Tamil Nadu"
     }
 
 
@@ -453,3 +455,55 @@ def test_request_lifecycle_logging(client, caplog):
         "request_id=" in message
         for message in messages
     )
+
+def test_lifespan_disposes_postgres_engines(monkeypatch):
+
+    import asyncio
+    from app.config import settings
+    from app.main import lifespan
+
+    disposed = []
+
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        "postgresql+psycopg://app:test@postgres:5432/orchestrai_business"
+    )
+    monkeypatch.setattr(
+        settings,
+        "CHECKPOINT_DATABASE_URL",
+        "postgresql://checkpoint:test@postgres:5432/orchestrai_checkpoints"
+    )
+    monkeypatch.setattr(
+        settings,
+        "get_checkpoint_connection_string",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("Runtime startup must not initialize checkpoint schema.")
+        )
+    )
+    monkeypatch.setattr(
+        settings,
+        "READONLY_DATABASE_URL",
+        "postgresql+psycopg://readonly:test@postgres:5432/orchestrai_business"
+    )
+
+    monkeypatch.setattr(
+        "app.main.check_postgres_connection",
+        lambda: True
+    )
+    monkeypatch.setattr(
+        "app.main.dispose_postgres_engine",
+        lambda: disposed.append("application")
+    )
+    monkeypatch.setattr(
+        "app.main.dispose_readonly_postgres_engine",
+        lambda: disposed.append("readonly")
+    )
+
+    async def exercise_lifespan():
+        async with lifespan(app):
+            pass
+
+    asyncio.run(exercise_lifespan())
+
+    assert disposed == ["application", "readonly"]

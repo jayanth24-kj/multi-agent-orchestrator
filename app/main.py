@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -10,6 +11,12 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import settings
+
+from app.database.db import (
+    check_postgres_connection,
+    dispose_postgres_engine,
+    dispose_readonly_postgres_engine,
+)
 from app.logging_config import setup_logging
 from app.routers.chat import router as chat_router
 from app.routers.analytics import router as analytics_router
@@ -26,9 +33,28 @@ async def lifespan(app: FastAPI):
     logger.info("Multi-Agent Orchestrator starting...")
     logger.info("Environment: %s", settings.APP_ENV)
 
-    yield
+    try:
+        if settings.DATABASE_URL:
+            await asyncio.to_thread(check_postgres_connection)
+            logger.info("PostgreSQL connectivity check: SUCCESS")
 
-    logger.info("Multi-Agent Orchestrator shutting down...")
+        if settings.CHECKPOINT_DATABASE_URL:
+            logger.info(
+                "PostgreSQL checkpoint schema is managed by the dedicated initializer."
+            )
+
+        yield
+
+    finally:
+        try:
+            if settings.DATABASE_URL:
+                await asyncio.to_thread(dispose_postgres_engine)
+        finally:
+            try:
+                if settings.READONLY_DATABASE_URL:
+                    await asyncio.to_thread(dispose_readonly_postgres_engine)
+            finally:
+                logger.info("Multi-Agent Orchestrator shutting down...")
 
 
 app = FastAPI(

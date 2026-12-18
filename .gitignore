@@ -1,4 +1,4 @@
-﻿.env
+.env
 .env.*
 !.env.example
 
@@ -17,7 +17,14 @@ __pycache__/
 
 data/
 
+# Local edit backups and temporary migration artifacts
+*.bak.*
+/migration-artifacts/
+
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+# Timestamped backups and local test artifacts
+*.backup*
+.orchestrai-test-conversation-id

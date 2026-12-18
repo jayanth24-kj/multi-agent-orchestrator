@@ -1,4 +1,3 @@
-
 import json
 import re
 
@@ -16,152 +15,90 @@ async def generate_sql(
     )
 
     prompt = f"""
-You are an expert SQLite query generator.
+You are an expert PostgreSQL query generator for a business analytics platform.
+Convert the user's question into exactly one valid PostgreSQL read-only SELECT query.
 
-Convert the user's question into a valid SQLite SELECT query.
+DATABASE SCHEMA
+Use only these public-schema tables and columns:
 
-DATABASE SCHEMA:
+1. public.campaigns: id, campaign_code, name, channel, start_date, end_date, budget, status, created_at, updated_at
+2. public.categories: id, category_code, name, description, parent_id, is_active, created_at, updated_at
+3. public.customers: id, customer_code, first_name, last_name, email, phone, city, state, country, postal_code, signup_date, segment, is_active, created_at, updated_at
+4. public.inventory_balances: id, warehouse_id, product_id, quantity_on_hand, quantity_reserved, reorder_level, created_at, updated_at
+5. public.inventory_movements: id, warehouse_id, product_id, movement_type, quantity, reference_type, reference_id, occurred_at, created_at, updated_at
+6. public.order_items: id, order_id, product_id, quantity, unit_price, unit_cost, discount_amount, line_total
+7. public.orders: id, order_number, customer_id, warehouse_id, campaign_id, order_date, status, currency, subtotal, discount_amount, tax_amount, shipping_amount, total_amount, created_at, updated_at
+8. public.payments: id, order_id, payment_reference, method, status, amount, currency, paid_at, created_at, updated_at
+9. public.products: id, sku, name, description, category_id, supplier_id, unit_cost, list_price, weight_kg, is_active, created_at, updated_at
+10. public.return_items: id, return_id, order_item_id, quantity, refund_amount
+11. public.returns: id, return_number, order_id, customer_id, status, reason, requested_at, approved_at, received_at, refund_amount, created_at, updated_at
+12. public.shipments: id, order_id, warehouse_id, tracking_number, carrier, status, shipped_at, delivered_at, shipping_cost, created_at, updated_at
+13. public.suppliers: id, supplier_code, name, contact_name, contact_email, phone, city, state, country, lead_time_days, is_active, created_at, updated_at
+14. public.warehouses: id, warehouse_code, name, city, state, country, capacity_units, is_active, created_at, updated_at
 
-Table: sales
-Columns:
-- id INTEGER
-- product TEXT
-- region TEXT
-- quantity INTEGER
-- unit_price REAL
-- sale_date TEXT
+RELATIONSHIPS
+- products.category_id = categories.id; products.supplier_id = suppliers.id
+- orders.customer_id = customers.id; orders.warehouse_id = warehouses.id; orders.campaign_id = campaigns.id
+- order_items.order_id = orders.id; order_items.product_id = products.id
+- payments.order_id = orders.id; shipments.order_id = orders.id; shipments.warehouse_id = warehouses.id
+- returns.order_id = orders.id; returns.customer_id = customers.id
+- return_items.return_id = returns.id; return_items.order_item_id = order_items.id
+- inventory_movements.warehouse_id = warehouses.id; inventory_movements.product_id = products.id
+- inventory_balances.warehouse_id = warehouses.id; inventory_balances.product_id = products.id
 
-IMPORTANT BUSINESS LOGIC:
+BUSINESS DEFINITIONS
+- Sales revenue = SUM(order_items.line_total). Never calculate it as quantity * unit_price; line_total already includes applicable discounts.
+- Units sold = SUM(order_items.quantity).
+- Average revenue per unit = SUM(order_items.line_total) / NULLIF(SUM(order_items.quantity), 0).
+- Order-item count = COUNT(*); distinct order count = COUNT(DISTINCT order_id).
+- Product names are products.name.
+- Customer geography uses customers.state; warehouse geography uses warehouses.state.
+- Customer-state sales and warehouse-state sales are separate dimensions. Never combine their totals or present them as one regional total.
+- There is no sales table and no region column. Never invent tables, columns, relationships, or metrics.
 
-Revenue = quantity * unit_price
-
-CONVERSATION HISTORY:
+CONVERSATION HISTORY
 {history_text}
 
-CURRENT USER QUESTION:
+CURRENT USER QUESTION
 {user_question}
 
-RULES:
+QUERY RULES
+1. Generate one read-only SELECT statement; WITH is allowed only for a SELECT-based CTE query.
+2. Use only the listed public tables, columns, and relationships. Use PostgreSQL syntax, never SQLite syntax.
+3. Never generate write or administrative operations such as INSERT, UPDATE, DELETE, MERGE, DROP, ALTER, TRUNCATE, CREATE, GRANT, or REVOKE.
+4. Use the business definitions above exactly. Never confuse the two: revenue ranking and units-sold ranking are distinct.
+5. Use GROUP BY for aggregations, ORDER BY for rankings, and LIMIT for top/bottom/highest/lowest requests. Rank by the metric the user actually requested.
+6. For customer-state questions, join customers to orders to order_items and use customers.state. For warehouse-state questions, join warehouses to orders to order_items and use warehouses.state.
+7. Apply the requested geography filter consistently to every part of a multi-metric query. Do not substitute customer state for warehouse state, or vice versa.
+8. If the user says only "region" without identifying the geography dimension, do not guess; clarification is required.
+9. Resolve references such as "it", "its", and "that product" from history only when unambiguous.
+10. Use safe SQL literals. Return valid JSON only, without markdown or commentary.
 
-1. Use only the sales table.
-2. Generate SELECT queries only.
-3. Never generate INSERT, UPDATE, DELETE, DROP,
-   ALTER, TRUNCATE, or other write operations.
-4. Revenue must always be calculated as:
-   SUM(quantity * unit_price)
-   when aggregating revenue.
-5. Use GROUP BY for product or region aggregations.
-6. Use ORDER BY for rankings.
-7. Use LIMIT when the user asks for the highest,
-   lowest, top, or bottom results.
-8. When ranking products by revenue, return:
-   product and revenue.
-9. When ranking regions by revenue, return:
-   region and revenue.
-10. When comparing products or regions, return
-    their names and revenue values.
-11. When asked for total revenue, return the
-    calculated total revenue.
-12. Resolve references like "it", "its", "that product"
-    using conversation history.
-13. If the previous answer identified a product and
-    the user asks a follow-up about it, filter using
-    WHERE product = '<identified product>'.
-14. Do not invent table names or columns.
-15. Return valid JSON only.
-16. "Most sold", "maximum sold", "highest quantity" and "most units sold"
-    mean ranking by SUM(quantity), NOT by revenue.
-17. When the user requests regional sales and a product ranking within
-    that region, apply the SAME region filter to both calculations.
-18. For a request containing both regional totals and the top-selling
-    product, return one result row containing the regional totals and
-    the top product's name, units sold and product revenue.
-19. Use a CTE or equivalent subqueries when needed to return multiple
-    requested metrics in one valid SELECT statement.
-20. Never substitute highest revenue for highest quantity, or vice versa.
+EXAMPLES
 
-EXAMPLES:
-
-Question: Which product has the highest revenue?
-
+Question: Which product generated the highest revenue?
 SQL:
-SELECT
-    product,
-    SUM(quantity * unit_price) AS revenue
-FROM sales
-GROUP BY product
-ORDER BY revenue DESC
+SELECT p.name AS product, SUM(oi.line_total) AS revenue
+FROM public.order_items AS oi
+JOIN public.products AS p ON p.id = oi.product_id
+GROUP BY p.name
+ORDER BY revenue DESC, p.name
 LIMIT 1;
 
-Question: Compare the top two products by revenue.
-
+Question: Which product sold the most units?
 SQL:
-SELECT
-    product,
-    SUM(quantity * unit_price) AS revenue
-FROM sales
-GROUP BY product
-ORDER BY revenue DESC
-LIMIT 2;
-
-Question: Which region generated the highest revenue?
-
-SQL:
-SELECT
-    region,
-    SUM(quantity * unit_price) AS revenue
-FROM sales
-GROUP BY region
-ORDER BY revenue DESC
+SELECT p.name AS product, SUM(oi.quantity) AS units_sold
+FROM public.order_items AS oi
+JOIN public.products AS p ON p.id = oi.product_id
+GROUP BY p.name
+ORDER BY units_sold DESC, p.name
 LIMIT 1;
 
-Question: What is the total revenue?
-
-SQL:
-SELECT
-    SUM(quantity * unit_price) AS total_revenue
-FROM sales;
-
-Question: Show me the sales for East region and which product is maximum sold?
-
-SQL:
-WITH region_totals AS (
-    SELECT
-        region,
-        SUM(quantity) AS total_units,
-        SUM(quantity * unit_price) AS total_revenue
-    FROM sales
-    WHERE LOWER(region) = LOWER('East')
-    GROUP BY region
-),
-product_ranking AS (
-    SELECT
-        product,
-        SUM(quantity) AS units_sold,
-        SUM(quantity * unit_price) AS product_revenue
-    FROM sales
-    WHERE LOWER(region) = LOWER('East')
-    GROUP BY product
-    ORDER BY units_sold DESC, product ASC
-    LIMIT 1
-)
-SELECT
-    region_totals.region,
-    region_totals.total_units,
-    region_totals.total_revenue,
-    product_ranking.product AS top_selling_product,
-    product_ranking.units_sold AS top_product_units_sold,
-    product_ranking.product_revenue AS top_product_revenue
-FROM region_totals
-CROSS JOIN product_ranking;
-
-Required JSON format:
-
+REQUIRED JSON FORMAT:
 {{
     "sql": "SELECT ..."
 }}
 """
-
     response = await generate_response(
         prompt,
         agent_name="sql_agent"
