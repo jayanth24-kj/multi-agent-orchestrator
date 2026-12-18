@@ -317,6 +317,30 @@ Before you begin, ensure you have the following installed:
    - **Backend API:** http://127.0.0.1:8000/
    - **API Docs:** http://127.0.0.1:8000/docs
 
+### Database Initialization (Docker Compose)
+
+After the containers are healthy, initialize the database schema and seed data:
+
+1. **Apply Alembic migrations** to create the retail analytics tables:
+
+   ```bash
+   alembic upgrade head
+   ```
+
+2. **Seed synthetic retail data** (development only):
+
+   ```bash
+   python -m app.database.seed --apply --confirm-seed
+   ```
+
+3. **Initialize LangGraph checkpoint schema:**
+
+   ```bash
+   python -m app.database.init_checkpoints
+   ```
+
+> The `docker/postgres/init/` SQL scripts run automatically on first container start and create the database roles (`orchestrai_app`, `orchestrai_checkpoint`, `orchestrai_checkpoint_migrator`, `orchestrai_readonly`) and the `orchestrai_checkpoints` database.
+
 ### Option 2: Local Development (Without Docker)
 
 1. **Backend setup:**
